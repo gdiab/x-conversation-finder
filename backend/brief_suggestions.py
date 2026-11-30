@@ -34,7 +34,7 @@ from backend.budget import meter_api_inference, prompt_token_bound
 from backend.config import get_settings
 from backend.gate.brief import render_brief_sentence, split_brief
 from backend.gate.product_link import product_url_error
-from backend.gate.reply_fit import quote_in_text
+from backend.gate.reply_fit import quote_form, quote_in_text
 from backend.gate.sentence_split import split_into_sentences
 from backend.ports.brief_suggester import (
     MAX_SUGGESTIONS,
@@ -170,6 +170,7 @@ async def suggest_brief_additions(
             "The model's answer was not in the expected form. Nothing was suggested; try again.",
         )
 
+    page_quote_form = quote_form(page.text)
     brief_folded = _collapsed_casefold(product_brief)
     suggestions: List[dict] = []
     seen: set = set()
@@ -178,7 +179,11 @@ async def suggest_brief_additions(
         sentence = _one_line(raw.sentence)
         quote = _one_line(raw.quote)
         folded = sentence.casefold()
-        if not quote_in_text(quote, page.text) or len(quote.split()) < MIN_QUOTE_WORDS or len(quote) > MAX_QUOTE_CHARS:
+        if (
+            len(quote.split()) < MIN_QUOTE_WORDS
+            or len(quote) > MAX_QUOTE_CHARS
+            or not quote_in_text(quote, normalized_text=page_quote_form)
+        ):
             dropped_quote += 1
             continue
         # One checkbox, one fact: a field holding two sentences is dropped
@@ -206,7 +211,10 @@ async def suggest_brief_additions(
         if sentence is None or raw.kind not in FLAG_KINDS or raw.brief_sentence_id in flagged:
             continue
         quote = _one_line(raw.quote)
-        if raw.kind == "contradicted" and (not quote_in_text(quote, page.text) or len(quote) > MAX_QUOTE_CHARS):
+        if raw.kind == "contradicted" and (
+            len(quote) > MAX_QUOTE_CHARS
+            or not quote_in_text(quote, normalized_text=page_quote_form)
+        ):
             continue  # a contradiction code cannot find on the page is not shown
         flagged.add(raw.brief_sentence_id)
         flags.append({
