@@ -207,6 +207,19 @@ def cut_to_bytes(text: str, max_bytes: int) -> Tuple[str, bool]:
     return data[:max_bytes].decode("utf-8", errors="ignore"), True
 
 
+class _SharedTransport(httpx.AsyncBaseTransport):
+    """An injected transport that a hop's client may close without closing it."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport):
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        pass
+
+
 class HttpPageFetcher(PageFetcherPort):
     """Reads a product page over HTTPS through the SSRF guard."""
 
@@ -238,19 +251,15 @@ class HttpPageFetcher(PageFetcherPort):
         the same IP would reuse the first host's TLS connection without
         verifying the second host's certificate.
         """
-        if self._transport is not None:
-            yield httpx.AsyncClient(
-                timeout=REQUEST_TIMEOUT,
-                follow_redirects=False,
-                trust_env=False,
-                transport=self._transport,
-            )
-            return
+        # Closing a client closes its transport; an injected (test) transport
+        # serves every hop, so each hop's client gets a wrapper that leaves it open.
+        transport = _SharedTransport(self._transport) if self._transport is not None else None
         async with httpx.AsyncClient(
             timeout=REQUEST_TIMEOUT,
             follow_redirects=False,
             trust_env=False,
             limits=httpx.Limits(max_keepalive_connections=0),
+            transport=transport,
         ) as client:
             yield client
 

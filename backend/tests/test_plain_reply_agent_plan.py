@@ -133,6 +133,9 @@ async def test_plan_post_delimiters_are_randomized_and_strip_breakouts(sample_po
     body = p1.split(f"{begin}\n", 1)[1].split(f"\n{end}", 1)[0]
     assert POST_START not in body and POST_END not in body and m1 not in body
     assert p1.index("The post block has ended") > p1.index(end)
+    # Model-written text (why it fits, the plan, a previous draft) follows the post,
+    # so the prompt must not say everything after it is from the tool
+    assert "Everything after this line is from the tool" not in p1
 
 
 # ---------- draft() with a plan ----------

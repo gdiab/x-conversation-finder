@@ -163,6 +163,9 @@ def test_written_draft_prompt_uses_randomized_delimiters_and_strips_breakouts(sa
     body = prompt.split(f"{begin}\n", 1)[1].split(f"\n{end}", 1)[0]
     assert end not in body and POST_END not in body and POST_START not in body and marker not in body
     assert prompt.index("The post block has ended") > prompt.index(f"\n{end}")
+    # Model-written text (why it fits, the plan, a previous draft) follows the post,
+    # so the prompt must not say everything after it is from the tool
+    assert "Everything after this line is from the tool" not in prompt
 
 
 def test_the_prompt_follows_a_plan_that_does_not_mention_the_product(sample_post):

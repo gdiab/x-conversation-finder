@@ -824,3 +824,41 @@ async def test_redirect_uses_fresh_client_and_connection_close_per_hop(monkeypat
     assert created_clients[0] is not created_clients[1]
     assert [r.headers["connection"] for r in recorder.requests] == ["close", "close"]
     assert [r.extensions["sni_hostname"] for r in recorder.requests] == ["host-a.example", "host-b.example"]
+
+
+async def test_each_hop_client_is_closed_and_an_injected_transport_stays_open(monkeypatch):
+    """Every hop's client is closed after its hop, also with an injected
+    transport, and closing it leaves the injected transport open for the next hop."""
+    from backend.adapters import http_page_fetcher
+
+    class _CountingTransport(httpx.MockTransport):
+        closes = 0
+
+        async def aclose(self):
+            type(self).closes += 1
+
+    recorder = _Recorder({
+        ("host-a.example", "/start"): (302, {"location": "https://host-b.example/docs"}, b""),
+        ("host-b.example", "/docs"): (200, {"content-type": "text/plain"}, b"Acme Relay works fine."),
+    })
+    transport = _CountingTransport(recorder)
+    real_client = httpx.AsyncClient
+    created_clients = []
+
+    def _spy_client(**kwargs):
+        client = real_client(**kwargs)
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(http_page_fetcher.httpx, "AsyncClient", _spy_client)
+    fetcher = HttpPageFetcher(
+        60000,
+        resolver=_resolver({"host-a.example": ["93.184.215.14"], "host-b.example": ["93.184.215.14"]}),
+        transport=transport,
+    )
+    page = await fetcher.fetch("https://host-a.example/start")
+
+    assert page.text == "Acme Relay works fine."
+    assert len(created_clients) == 2
+    assert all(client.is_closed for client in created_clients)
+    assert _CountingTransport.closes == 0

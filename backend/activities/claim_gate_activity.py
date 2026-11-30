@@ -76,26 +76,6 @@ class ClaimGateInput:
     product_url: Optional[str] = None
 
 
-# Precompiled regexes for has_unresolved_referent:
-# QA R13: Use explicit unicode escapes for curly quotes (\u201c, \u201d,
-# \u2018, \u2019), guillemets (\u00ab, \u00bb), dash, bullet (\u2022),
-# en dash (\u2013), em dash (\u2014).
-_LEADING_PUNCT_RE = re.compile(
-    r'^["\'\[\(\{<\u201c\u201d\u2018\u2019\u00ab\u00bb\-\u2022\u2013\u2014]+'
-)
-_DISCOURSE_MARKERS_RE = re.compile(
-    r'^(?:(?:and|also|but|so|however|plus|then|additionally|moreover|'
-    r'therefore|otherwise|thus|hence|still|yet)(?:\s*,)?\s+)+'
-)
-# Note: "It's", "That's", "They're" and "Its" remain flagged;
-# QA R13: "Both" is only flagged when followed by verb or 'of'.
-_UNRESOLVED_REFERENT_RE = re.compile(
-    r'^(?:it(?:\'s)?|its|this|that(?:\'s)?|these|those|they(?:\'re)?|'
-    r'them|their|such|the above|the former|the latter|which(?:\s+means)?|'
-    r'here|both\s+(?:are|is|do|does|have|has|were|was|of))\b'
-)
-
-
 def has_unresolved_referent(text: str) -> bool:
     """
     Check if a sentence starts with an unresolved referent.
@@ -111,9 +91,74 @@ def has_unresolved_referent(text: str) -> bool:
     
     Returns True if the sentence starts with an unresolved referent.
     """
-    normalized = _LEADING_PUNCT_RE.sub('', text.strip()).strip().lower()
-    normalized = _DISCOURSE_MARKERS_RE.sub('', normalized, count=1)
-    return _UNRESOLVED_REFERENT_RE.match(normalized) is not None
+    # Strip leading straight/curly quotes, brackets, and punctuation
+    normalized = text.strip()
+    # QA R13: Use explicit unicode escapes for curly quotes
+    # \u201c = " (left double quote), \u201d = " (right double quote)
+    # \u2018 = ' (left single quote), \u2019 = ' (right single quote)
+    # \u00ab = « (left guillemet), \u00bb = » (right guillemet)
+    # Also strip leading dash, bullet, en dash (\u2013), em dash (\u2014)
+    normalized = re.sub(r'^["\'\[\(\{<\u201c\u201d\u2018\u2019\u00ab\u00bb\-\u2022\u2013\u2014]+', '', normalized)
+    normalized = normalized.strip().lower()
+    
+    # Skip leading conjunctions and discourse markers (with optional comma)
+    # QA R13: Add Therefore, Otherwise, Thus, Hence, Still, Yet
+    # Pattern: word + optional comma + space
+    discourse_markers = [
+        r'^and\s*,?\s+',
+        r'^also\s*,?\s+',
+        r'^but\s*,?\s+',
+        r'^so\s*,?\s+',
+        r'^however\s*,?\s+',
+        r'^plus\s*,?\s+',
+        r'^then\s*,?\s+',
+        r'^additionally\s*,?\s+',
+        r'^moreover\s*,?\s+',
+        r'^therefore\s*,?\s+',
+        r'^otherwise\s*,?\s+',
+        r'^thus\s*,?\s+',
+        r'^hence\s*,?\s+',
+        r'^still\s*,?\s+',
+        r'^yet\s*,?\s+',
+    ]
+    for marker in discourse_markers:
+        normalized = re.sub(marker, '', normalized, count=1)
+    
+    # Unresolved referent patterns at the start of a sentence
+    # Note: "It's", "That's", "They're" and "Its" remain flagged
+    # QA R13: "Both" is special - only flag when followed by verb or 'of'
+    unresolved_patterns = [
+        r'^it\b',
+        r'^it\'s\b',
+        r'^its\b',
+        r'^this\b',
+        r'^that\b',
+        r'^that\'s\b',
+        r'^these\b',
+        r'^those\b',
+        r'^they\b',
+        r'^they\'re\b',
+        r'^them\b',
+        r'^their\b',
+        r'^such\b',
+        r'^the above\b',
+        r'^the former\b',
+        r'^the latter\b',
+        r'^which\b',
+        r'^which means\b',
+        r'^here\b',
+    ]
+    
+    for pattern in unresolved_patterns:
+        if re.match(pattern, normalized):
+            return True
+    
+    # QA R13: Special handling for "Both"
+    # Only flag when followed by: are/is/do/does/have/has/were/was/of
+    if re.match(r'^both\s+(are|is|do|does|have|has|were|was|of)\b', normalized):
+        return True
+    
+    return False
 
 
 def claim_selectability_error(sentences: List[str], index: int) -> str:
