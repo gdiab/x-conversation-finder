@@ -780,18 +780,22 @@ def test_a_removal_drops_every_thread_post_from_the_card():
 
 
 @pytest.mark.asyncio
-async def test_a_thread_posts_removal_drops_it_from_other_posts_threads(make_review_input):
+@pytest.mark.parametrize("mode", ["assembled", "written"])
+async def test_a_thread_posts_removal_drops_it_from_other_posts_threads(make_review_input, mode):
     """3002 is in 3003's thread; when 3002's own removal is recorded, its
     copy goes from 3003's card and from every working document of 3003's
-    Review (the evidence and each draft attempt's copy)."""
+    Review (the evidence and each draft attempt's copy), with the model text
+    written after reading it: the plan's reason and the draft."""
     from backend.activities.store_activities import DeletePostTextInput, _delete_post_text_sync
+    from backend.activities.store_activities import POST_TEXT_REMOVED
     from backend.database import ReviewDocDB
 
-    review_input = make_review_input(post=_matched())
-    workflow_id = "review:test:3003_thread_removal"
+    review_input = make_review_input(post=_matched(), product_name="Acme" if mode == "written" else "")
+    workflow_id = f"review:test:3003_thread_removal_{mode}"
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with Worker(env.client, task_queue="test", workflows=[ReviewWorkflow],
-                          activities=build_activities(ThreadXClient(), FakeReplyAgent(), FakeClaimChecker())):
+                          activities=build_activities(ThreadXClient(), FakeReplyAgent(), FakeClaimChecker(),
+                                                      draft_mode=mode)):
             handle = await env.client.start_workflow(ReviewWorkflow.run, review_input, id=workflow_id,
                                                      task_queue="test")
             await wait_for_card_ready(handle)
@@ -810,6 +814,78 @@ async def test_a_thread_posts_removal_drops_it_from_other_posts_threads(make_rev
         db.close()
     assert sum(1 for d in docs if isinstance(d, dict) and d.get("author_thread")) >= 2
     assert SECOND_TEXT not in json.dumps(docs) and SECOND_TEXT not in json.dumps(card)
+    evidence = card["evidence"]
+    assert evidence["reply_plan"]["mention_product_reason"] == POST_TEXT_REMOVED
+    assert evidence["reply_plan"]["target_point"]  # verified matched-post text stays
+    if mode == "written":
+        assert evidence["draft"]["text"] == POST_TEXT_REMOVED
+    for doc in docs:
+        if isinstance(doc, dict) and isinstance(doc.get("draft"), dict) and mode == "written":
+            assert doc["draft"]["text"] == POST_TEXT_REMOVED
+
+
+@pytest.mark.asyncio
+async def test_a_stale_write_cannot_put_a_removed_thread_post_back(make_review_input):
+    """An activity that loaded the evidence before a thread post's removal
+    (a plan or draft during its model call) writes it back: the document
+    write and the card write drop the post in their transaction."""
+    from backend.activities.store_activities import (
+        DeletePostTextInput, UpdateCardInput, _delete_post_text_sync, _update_card_sync,
+    )
+    from backend.database import ReviewCardDB
+
+    review_input = make_review_input(post=_matched())
+    workflow_id = "review:test:3003_stale"
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with Worker(env.client, task_queue="test", workflows=[ReviewWorkflow],
+                          activities=build_activities(ThreadXClient(), FakeReplyAgent(), FakeClaimChecker())):
+            handle = await env.client.start_workflow(ReviewWorkflow.run, review_input, id=workflow_id,
+                                                     task_queue="test")
+            await wait_for_card_ready(handle)
+
+    stale = review_docs.load_doc(workflow_id, "3003", review_docs.EVIDENCE_SLOT, Evidence)
+    stale_card = next(c for c in get_all_cards() if c["workflow_id"] == workflow_id)["evidence"]
+    review_docs.store_posts([thread_posts()[1]])
+    _delete_post_text_sync(DeletePostTextInput(workflow_id="review:test:3002", idempotency_key="d", post_id="3002"))
+
+    review_docs.save_doc(workflow_id, "3003", review_docs.EVIDENCE_SLOT, stale)  # the stale write
+    thread = review_docs.load_doc(workflow_id, "3003", review_docs.EVIDENCE_SLOT, Evidence).author_thread
+    assert [p.id for p in thread.earlier] == ["3001"] and not thread.earlier_complete
+
+    db = get_db()
+    try:  # a card row written back from before the removal
+        row = db.get(ReviewCardDB, workflow_id)
+        row.evidence_data = stale_card
+        db.commit()
+    finally:
+        db.close()
+    assert SECOND_TEXT in json.dumps(next(c for c in get_all_cards() if c["workflow_id"] == workflow_id))
+    _update_card_sync(UpdateCardInput(workflow_id=workflow_id, idempotency_key="u", status="pending"))
+    assert SECOND_TEXT not in json.dumps(next(c for c in get_all_cards() if c["workflow_id"] == workflow_id))
+
+
+@pytest.mark.asyncio
+async def test_a_post_older_than_the_search_window_has_its_later_side_marked():
+    from datetime import timedelta
+
+    client = ThreadXClient()
+    old = dataclasses.replace(_matched(), created_at=(datetime.now(timezone.utc) - timedelta(days=8)).isoformat())
+    thread = await read_author_thread(old, *_reader(client), max_earlier=5, followup_page=10,
+                                      now=datetime.now(timezone.utc))
+    assert not thread.later_complete
+    fresh = await read_author_thread(_matched(), *_reader(client), max_earlier=5, followup_page=10,
+                                     now=datetime.now(timezone.utc))
+    assert fresh.later_complete
+
+
+def test_a_target_point_found_only_in_the_thread_fails_the_plan_check():
+    """The plan check still reads the matched post alone."""
+    from backend.planning import validate_reply_plan
+
+    plan = ReplyPlan(reply_type="add_observation", target_point=SECOND_TEXT, mention_product=False,
+                     mention_product_reason="r")
+    assert validate_reply_plan(plan, MATCHED_TEXT)
+    assert not validate_reply_plan(dataclasses.replace(plan, target_point=MATCHED_TEXT), MATCHED_TEXT)
 
 
 @pytest.mark.asyncio

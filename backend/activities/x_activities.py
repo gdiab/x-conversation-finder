@@ -1,6 +1,7 @@
 """X API activities with injected client."""
 
 import asyncio
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Optional, List, Union
 
@@ -116,10 +117,10 @@ class CheckFollowupInput:
 
 
 def _store_author_thread(workflow_id: str, post_id: str, thread: AuthorThread, what: str) -> None:
-    """Store the thread on the Review's evidence, in one write transaction
-    with the removal check: a thread post whose removal was recorded while
-    the thread was read is dropped here (delete_post_text takes the same
-    lock, and drops it from threads already stored)."""
+    """Store the thread on the Review's evidence. save_doc_in drops, in this
+    write transaction, a thread post whose removal was recorded while the
+    thread was read (delete_post_text takes the same lock, and drops it
+    from threads already stored), and marks its side incomplete."""
     from sqlalchemy import text as sql_text
     from backend.database import get_db
 
@@ -127,16 +128,6 @@ def _store_author_thread(workflow_id: str, post_id: str, thread: AuthorThread, w
         db = get_db()
         try:
             db.execute(sql_text("BEGIN IMMEDIATE"))
-            removed = {
-                p.id for p in thread.earlier + thread.later if review_docs._post_removed(db, p.id)
-            }
-            if removed:
-                if any(p.id in removed for p in thread.earlier):
-                    thread.earlier_complete = False
-                if any(p.id in removed for p in thread.later):
-                    thread.later_complete = False
-                thread.earlier = [p for p in thread.earlier if p.id not in removed]
-                thread.later = [p for p in thread.later if p.id not in removed]
             evidence = review_docs.load_doc_in(db, workflow_id, post_id, review_docs.EVIDENCE_SLOT, Evidence)
             evidence.author_thread = thread
             review_docs.save_doc_in(db, workflow_id, post_id, review_docs.EVIDENCE_SLOT, evidence)
@@ -570,6 +561,7 @@ class XActivities:
                     search,
                     max_earlier=settings.author_thread_max_earlier,
                     followup_page=self._x_client.billable_max_results(settings.author_thread_followup_page),
+                    now=datetime.now(timezone.utc),
                 )
                 thread.x_reads = billed[0]
             except Exception as e:

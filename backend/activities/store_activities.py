@@ -701,6 +701,9 @@ def _store_card_in_transaction(input: StoreCardInput, make_current: bool) -> boo
                 card_db.status = existing.status
                 card_db.skip_reason = existing.skip_reason
         
+        # A thread post removed meanwhile is not written back
+        scrub_card_thread(db, card_db)
+
         # Use INSERT...ON CONFLICT (B3)
         # SQLAlchemy's merge() provides upsert-like behavior
         db.merge(card_db)
@@ -851,6 +854,8 @@ def _update_card_in_transaction(input: UpdateCardInput) -> bool:
         
         if (card_db.post_data or {}).get("text_removed"):
             _redact_removed_card_db(card_db)
+        # A thread post removed meanwhile is not written back
+        scrub_card_thread(db, card_db)
         
         db.commit()
         return True
@@ -1066,27 +1071,89 @@ def redact_recorded_removals() -> RecordedRemovals:
     return RecordedRemovals(changed=changed, checkpoint_pending=pending)
 
 
-def drop_thread_post(evidence_data: Any, post_id: str) -> Optional[Dict[str, Any]]:
-    """An evidence dict without `post_id` in its author_thread, or None when
-    the post is not in it. The side it left is marked incomplete, so the card
-    and the prompts say the thread is missing a post."""
+def drop_thread_posts(evidence_data: Any, removed_ids: Any) -> Optional[Dict[str, Any]]:
+    """An evidence dict without the posts of `removed_ids` in its
+    author_thread, or None when none of them is in it.
+
+    The side that lost a post is marked incomplete, so the card and the
+    prompts say the thread is missing a post. The plan and the drafts were
+    written by models that read the thread, so the text they wrote can
+    repeat the removed post: the plan's reason and the draft are redacted as
+    for a removal of the post itself (_redact_draft: a written draft's text,
+    its checks and hints, a founder edit, the gate details). The target
+    point stays: code verified it is the matched post's own text.
+    """
     if not isinstance(evidence_data, dict):
         return None
     thread = evidence_data.get("author_thread")
     if not isinstance(thread, dict):
         return None
+    removed = {str(i) for i in removed_ids}
     changed = dict(thread)
     found = False
     for side, complete in (("earlier", "earlier_complete"), ("later", "later_complete")):
         posts = thread.get(side)
         if not isinstance(posts, list):
             continue
-        kept = [p for p in posts if not (isinstance(p, dict) and str(p.get("id")) == str(post_id))]
+        kept = [p for p in posts if not (isinstance(p, dict) and str(p.get("id")) in removed)]
         if len(kept) != len(posts):
             changed[side] = kept
             changed[complete] = False
             found = True
-    return {**evidence_data, "author_thread": changed} if found else None
+    if not found:
+        return None
+    result = {**evidence_data, "author_thread": changed}
+    plan = result.get("reply_plan")
+    if isinstance(plan, dict) and plan.get("mention_product_reason"):
+        result["reply_plan"] = {**plan, "mention_product_reason": POST_TEXT_REMOVED}
+    if isinstance(result.get("draft"), dict):
+        result["draft"] = _redact_draft(result["draft"], result.get("founder_materials"))
+    return result
+
+
+def thread_post_ids(evidence_data: Any) -> List[str]:
+    thread = evidence_data.get("author_thread") if isinstance(evidence_data, dict) else None
+    if not isinstance(thread, dict):
+        return []
+    return [
+        str(p.get("id"))
+        for side in ("earlier", "later")
+        for p in (thread.get(side) if isinstance(thread.get(side), list) else [])
+        if isinstance(p, dict) and p.get("id") is not None
+    ]
+
+
+def drop_removed_thread_posts(db, evidence_data: Any) -> Optional[Dict[str, Any]]:
+    """drop_thread_posts for every thread post whose removal is recorded.
+    Every write of evidence that can hold a thread calls it inside its write
+    transaction (save_doc_in, the card writes), so an activity that loaded
+    the evidence before a removal cannot write the removed post back."""
+    from backend import review_docs
+
+    removed = [i for i in thread_post_ids(evidence_data) if review_docs._post_removed(db, i)]
+    return drop_thread_posts(evidence_data, removed) if removed else None
+
+
+def _drop_card_thread_posts(card: ReviewCardDB, evidence: Dict[str, Any]) -> None:
+    """Store a card's evidence after thread posts were dropped; a founder's
+    edit results quote the draft and go with it, as in redact_removed_card."""
+    card.evidence_data = evidence
+    flag_modified(card, "evidence_data")
+    for key, redact in (
+        ("edited_text_gate_results", redact_edit_results),
+        ("post_anyway_failing_sentences", redact_failing_sentences),
+    ):
+        value = getattr(card, key)
+        if value:
+            setattr(card, key, redact(value))
+            flag_modified(card, key)
+
+
+def scrub_card_thread(db, card: ReviewCardDB) -> None:
+    """A card write's check for thread posts whose removal is recorded."""
+    evidence = drop_removed_thread_posts(db, card.evidence_data)
+    if evidence is not None:
+        _drop_card_thread_posts(card, evidence)
 
 
 def remove_thread_copies(db, post_id: str) -> None:
@@ -1098,13 +1165,12 @@ def remove_thread_copies(db, post_id: str) -> None:
 
     has_thread = func.json_extract(ReviewCardDB.evidence_data, "$.author_thread").isnot(None)
     for card in db.query(ReviewCardDB).filter(has_thread):
-        evidence = drop_thread_post(card.evidence_data, post_id)
+        evidence = drop_thread_posts(card.evidence_data, [post_id])
         if evidence is not None:
-            card.evidence_data = evidence
-            flag_modified(card, "evidence_data")
+            _drop_card_thread_posts(card, evidence)
     doc_has_thread = func.json_extract(ReviewDocDB.data, "$.author_thread").isnot(None)
     for doc in db.query(ReviewDocDB).filter(doc_has_thread):
-        data = drop_thread_post(doc.data, post_id)
+        data = drop_thread_posts(doc.data, [post_id])
         if data is not None:
             doc.data = data
             flag_modified(doc, "data")

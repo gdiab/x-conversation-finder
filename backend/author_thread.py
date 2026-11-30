@@ -29,6 +29,7 @@ A post whose removal is recorded (another Review of it found it gone) is
 treated as gone without an X read, and its text is never stored.
 """
 
+from datetime import datetime, timedelta
 from typing import Awaitable, Callable, List, Optional
 
 from backend.models import AuthorThread, Post, ThreadPost
@@ -43,6 +44,10 @@ AUTHOR_THREAD_RULE_VERSION = "2026-11-30"
 # (backend/adapters/plain_reply_agent.py)
 THREAD_START = "<<<THREAD"
 THREAD_END = "THREAD>>>"
+
+# X's recent search covers the last 7 days: follow-ups older than that are
+# not found
+RECENT_SEARCH_WINDOW = timedelta(days=7)
 
 Lookup = Callable[[str], Awaitable[Optional[Post]]]
 Search = Callable[[str, Optional[str], int], Awaitable[SearchResult]]
@@ -72,6 +77,21 @@ def _id_order(post_id: str) -> tuple:
     return (0, int(post_id), "") if post_id.isdigit() else (1, 0, post_id)
 
 
+def _older_than_window(post: Post, now: Optional[datetime]) -> bool:
+    """Whether some of the time after the post is outside recent search.
+    Unknown (no clock, an unreadable date) counts as inside: a post found
+    by recent search is at most 7 days old."""
+    if now is None:
+        return False
+    try:
+        created = datetime.fromisoformat(post.created_at.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return False
+    if created.tzinfo is None:
+        return False
+    return now - created > RECENT_SEARCH_WINDOW
+
+
 def _thread_post(post: Post) -> ThreadPost:
     return ThreadPost(id=post.id, text=post.text, created_at=post.created_at, url=post.url)
 
@@ -82,6 +102,7 @@ async def read_author_thread(
     search: Search,
     max_earlier: int,
     followup_page: int,
+    now: Optional[datetime] = None,
 ) -> AuthorThread:
     """Read the author's thread around `post` (see the module docstring).
 
@@ -132,7 +153,9 @@ async def read_author_thread(
                 chain.add(candidate.id)
                 later.append(_thread_post(candidate))
         thread.later = later
-        # A full page may have more posts after it: say so on the card
-        thread.later_complete = result.billable_reads < followup_page
+        # A full page may have more posts after it, and a post older than
+        # the search window may have follow-ups the search cannot return:
+        # say so on the card
+        thread.later_complete = result.billable_reads < followup_page and not _older_than_window(post, now)
 
     return thread
