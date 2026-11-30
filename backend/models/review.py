@@ -2,9 +2,9 @@
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Optional, Literal
+from typing import Any, Dict, Optional, Literal
 
-from .evidence import Evidence
+from .evidence import Claim, Draft, Evidence, Segment
 from .reply_plan import reply_plan_card_fields
 from .written import draft_mode_card_fields, sentence_check_card_fields, written_draft_card_fields
 from .post import Post
@@ -23,6 +23,93 @@ class SentenceGateResult:
     kept_segment: bool  # True if verbatim match to gated segment
     source_passage_id: Optional[str] = None
     sentence_index: Optional[int] = None
+    phrase_id: Optional[str] = None  # QA R13: Fixed phrase ID for non_claims
+
+
+def _segment_to_dict(segment: Segment) -> Dict[str, Any]:
+    return {
+        "kind": segment.kind,
+        "text": segment.text,
+        "source_passage_id": segment.source_passage_id,
+        "sentence_index": segment.sentence_index,
+        "phrase_id": segment.phrase_id,  # issue #9: removal keeps valid phrase segments
+    }
+
+
+def _claim_to_dict(claim: Claim) -> Dict[str, Any]:
+    return {
+        "text": claim.text,
+        "cited_passage_ids": claim.cited_passage_ids,
+        "quoted_spans": claim.quoted_spans,
+    }
+
+
+def draft_to_dict(draft: Optional[Draft]) -> Optional[Dict[str, Any]]:
+    """Serialize a Draft into the shared card/DB JSON shape.
+
+    Used by ReviewCard.to_dict(), store_activities._card_to_db(), and
+    store_activities._update_card_in_transaction() so all views stay in sync.
+    """
+    if draft is None:
+        return None
+    return {
+        "text": draft.text,
+        "segments": [_segment_to_dict(s) for s in draft.segments],
+        "claim_gate": {
+            "passed": draft.claim_gate.passed,
+            "segments": [_segment_to_dict(s) for s in draft.claim_gate.segments],
+            "failed_sentences": [
+                {
+                    "sentence": sentence,
+                    "reason": reason,
+                }
+                for sentence, reason in draft.claim_gate.failed_sentences
+            ],
+            "reasoning": draft.claim_gate.reasoning,
+            # Legacy fields for backwards compatibility
+            "claims": [_claim_to_dict(c) for c in draft.claim_gate.claims],
+            "failed_claims": [
+                {
+                    "claim": _claim_to_dict(c),
+                    "reason": reason,
+                }
+                for c, reason in draft.claim_gate.failed_claims
+            ],
+        },
+        "steers_applied": draft.steers_applied,
+        "token_count": draft.token_count,
+        "model_used": draft.model_used,
+        "input_tokens": draft.input_tokens,
+        "output_tokens": draft.output_tokens,
+        "plan_conformance_failures": list(draft.plan_conformance_failures),  # issue #5
+        **written_draft_card_fields(draft),  # issue #12
+    }
+
+
+def evidence_to_dict(evidence: Evidence) -> Dict[str, Any]:
+    """Serialize an Evidence object into the shared card/DB JSON shape."""
+    return {
+        "post_id": evidence.post_id,
+        "matched_topic": evidence.matched_topic,
+        "why_it_fits": evidence.why_it_fits,
+        "confidence_score": evidence.confidence_score,
+        "confidence_inputs": evidence.confidence_inputs,
+        "founder_materials": [
+            {
+                "source": m.source,
+                "passage": m.passage,
+                "relevance": m.relevance,
+                "passage_id": m.passage_id,  # issue #9: as on the stored card
+            }
+            for m in evidence.founder_materials
+        ],
+        "draft": draft_to_dict(evidence.draft),
+        "skip_reason": evidence.skip_reason,
+        # Issue #4: should-we-reply features and checks
+        "reply_fit": asdict(evidence.reply_fit) if evidence.reply_fit else None,
+        **reply_plan_card_fields(evidence),  # issue #5
+        **draft_mode_card_fields(evidence),  # issue #12
+    }
 
 
 @dataclass
@@ -64,88 +151,7 @@ class ReviewCard:
                 "like_count": self.post.like_count,
                 "reply_count": self.post.reply_count,
             },
-            "evidence": {
-                "post_id": self.evidence.post_id,
-                "matched_topic": self.evidence.matched_topic,
-                "why_it_fits": self.evidence.why_it_fits,
-                "confidence_score": self.evidence.confidence_score,
-                "confidence_inputs": self.evidence.confidence_inputs,
-                "founder_materials": [
-                    {
-                        "source": m.source,
-                        "passage": m.passage,
-                        "relevance": m.relevance,
-                        "passage_id": m.passage_id,  # issue #9: as on the stored card
-                    }
-                    for m in self.evidence.founder_materials
-                ],
-                "draft": {
-                    "text": self.evidence.draft.text,
-                    "segments": [
-                        {
-                            "kind": s.kind,
-                            "text": s.text,
-                            "source_passage_id": s.source_passage_id,
-                            "sentence_index": s.sentence_index,
-                            "phrase_id": s.phrase_id,
-                        }
-                        for s in self.evidence.draft.segments
-                    ],
-                    "claim_gate": {
-                        "passed": self.evidence.draft.claim_gate.passed,
-                        "segments": [
-                            {
-                                "kind": s.kind,
-                                "text": s.text,
-                                "source_passage_id": s.source_passage_id,
-                                "sentence_index": s.sentence_index,
-                                "phrase_id": s.phrase_id,
-                            }
-                            for s in self.evidence.draft.claim_gate.segments
-                        ],
-                        "failed_sentences": [
-                            {
-                                "sentence": sentence,
-                                "reason": reason,
-                            }
-                            for sentence, reason in self.evidence.draft.claim_gate.failed_sentences
-                        ],
-                        "reasoning": self.evidence.draft.claim_gate.reasoning,
-                        # Legacy fields for backwards compatibility
-                        "claims": [
-                            {
-                                "text": c.text,
-                                "cited_passage_ids": c.cited_passage_ids,
-                                "quoted_spans": c.quoted_spans,
-                            }
-                            for c in self.evidence.draft.claim_gate.claims
-                        ],
-                        "failed_claims": [
-                            {
-                                "claim": {
-                                    "text": c.text,
-                                    "cited_passage_ids": c.cited_passage_ids,
-                                    "quoted_spans": c.quoted_spans,
-                                },
-                                "reason": reason,
-                            }
-                            for c, reason in self.evidence.draft.claim_gate.failed_claims
-                        ],
-                    },
-                    "steers_applied": self.evidence.draft.steers_applied,
-                    "token_count": self.evidence.draft.token_count,
-                    "model_used": self.evidence.draft.model_used,
-                    "input_tokens": self.evidence.draft.input_tokens,
-                    "output_tokens": self.evidence.draft.output_tokens,
-                    "plan_conformance_failures": list(self.evidence.draft.plan_conformance_failures),  # issue #5
-                    **written_draft_card_fields(self.evidence.draft),  # issue #12
-                } if self.evidence.draft else None,
-                "skip_reason": self.evidence.skip_reason,
-                # Issue #4: should-we-reply features and checks
-                "reply_fit": asdict(self.evidence.reply_fit) if self.evidence.reply_fit else None,
-                **reply_plan_card_fields(self.evidence),  # issue #5
-                **draft_mode_card_fields(self.evidence),  # issue #12
-            },
+            "evidence": evidence_to_dict(self.evidence),
             "status": self.status,  # R4-NN5: status is already a str (ReviewStatusStr), not enum
             "created_at": self.created_at,
             "updated_at": self.updated_at,

@@ -18,7 +18,7 @@ from temporalio import activity
 import re
 import unicodedata
 
-from backend.models import FounderMaterial, Segment, ClaimGateResult
+from backend.models import FounderMaterial, Segment, ClaimGateResult, SentenceGateResult
 from backend.models.summaries import GateSummary
 from backend.gate.product_link import (
     PRODUCT_LINK_CHARS, X_LINK_CHARS, append_product_link, linked_max_chars, strip_product_link,
@@ -297,17 +297,8 @@ class EditedTextGateInput:
     product_url: Optional[str] = None
 
 
-@dataclass
-class SentenceGateResult:
-    """Per-sentence gate result for edited text."""
-    sentence: str
-    passed: bool
-    kind: str  # "claim" or "non_claim"
-    reason: str  # Failure reason or empty if passed
-    kept_segment: bool  # True if verbatim match to gated segment
-    source_passage_id: Optional[str] = None
-    sentence_index: Optional[int] = None
-    phrase_id: Optional[str] = None  # QA R13: Fixed phrase ID for non_claims
+# SentenceGateResult is defined in backend.models.review and re-exported here
+# for callers that import it from backend.activities.claim_gate_activity.
 
 
 def _verdict_reusable(

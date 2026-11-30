@@ -22,11 +22,12 @@ Only posts written by a listed account are skipped. A post that mentions one
 import json
 import logging
 import re
-import threading
 from datetime import datetime, timezone
-from typing import Iterable, List, Sequence, Tuple
+from typing import Iterable, List, Optional, Sequence, Tuple
 
-from backend.database import GlobalSettingsDB, get_db
+from sqlalchemy import text
+
+from backend.database import GlobalSettingsDB, db_session
 from backend.models import Post
 
 logger = logging.getLogger(__name__)
@@ -66,62 +67,76 @@ def normalize_handles(raw: Iterable[str]) -> List[str]:
     return handles
 
 
+def _parse_stored_handles(row: Optional[GlobalSettingsDB]) -> List[str]:
+    """Decode and normalize the stored JSON list; log and return [] if corrupt."""
+    if row is None:
+        return []
+    try:
+        stored = json.loads(row.value)
+        if not isinstance(stored, list) or not all(isinstance(h, str) for h in stored):
+            raise ValueError("not a list of strings")
+        return normalize_handles(stored)
+    except ValueError as e:
+        logger.error(f"Stored skipped accounts are unreadable ({e}); skipping no accounts")
+        return []
+
+
+def _write_handles_row(db, row: Optional[GlobalSettingsDB], handles: List[str]) -> None:
+    """Insert or update the skipped_accounts row within an active transaction."""
+    now = datetime.now(timezone.utc).isoformat()
+    encoded = json.dumps(handles)
+    if row is None:
+        db.add(GlobalSettingsDB(key=SETTING_KEY, value=encoded, last_updated=now))
+    else:
+        row.value = encoded
+        row.last_updated = now
+
+
 def get_skipped_accounts() -> List[str]:
     """The stored list, normalized; empty when none was saved. A stored value
     that cannot be read is logged and treated as empty: the watch searches
     as it did before the list existed, instead of failing."""
-    db = get_db()
-    try:
+    with db_session() as db:
         row = db.query(GlobalSettingsDB).filter(GlobalSettingsDB.key == SETTING_KEY).first()
-        if row is None:
-            return []
-        try:
-            stored = json.loads(row.value)
-            if not isinstance(stored, list) or not all(isinstance(h, str) for h in stored):
-                raise ValueError("not a list of strings")
-            return normalize_handles(stored)
-        except ValueError as e:
-            logger.error(f"Stored skipped accounts are unreadable ({e}); skipping no accounts")
-            return []
-    finally:
-        db.close()
-
-
-# The API's request threads change the list read-modify-write; the worker
-# only reads it
-_edit_lock = threading.Lock()
+        return _parse_stored_handles(row)
 
 
 def add_skipped_accounts(raw: Iterable[str]) -> List[str]:
     """Add handles to the end of the stored list (one already on it stays
     where it is); returns the list. Raises ValueError as normalize_handles."""
-    with _edit_lock:
-        return set_skipped_accounts([*get_skipped_accounts(), *normalize_handles(raw)])
+    incoming = normalize_handles(raw)
+    with db_session() as db:
+        db.execute(text("BEGIN IMMEDIATE"))
+        row = db.query(GlobalSettingsDB).filter(GlobalSettingsDB.key == SETTING_KEY).first()
+        current = _parse_stored_handles(row)
+        handles = normalize_handles([*current, *incoming])
+        _write_handles_row(db, row, handles)
+        db.commit()
+    return handles
 
 
 def remove_skipped_accounts(raw: Iterable[str]) -> List[str]:
     """Remove handles from the stored list (one not on it is ignored);
     returns the list. Raises ValueError as normalize_handles."""
     removed = set(normalize_handles(raw))
-    with _edit_lock:
-        return set_skipped_accounts([h for h in get_skipped_accounts() if h not in removed])
+    with db_session() as db:
+        db.execute(text("BEGIN IMMEDIATE"))
+        row = db.query(GlobalSettingsDB).filter(GlobalSettingsDB.key == SETTING_KEY).first()
+        current = _parse_stored_handles(row)
+        handles = [h for h in current if h not in removed]
+        _write_handles_row(db, row, handles)
+        db.commit()
+    return handles
 
 
 def set_skipped_accounts(raw: Iterable[str]) -> List[str]:
     """Normalize and store the list (replacing the stored one); returns it."""
     handles = normalize_handles(raw)
-    now = datetime.now(timezone.utc).isoformat()
-    db = get_db()
-    try:
+    with db_session() as db:
+        db.execute(text("BEGIN IMMEDIATE"))
         row = db.query(GlobalSettingsDB).filter(GlobalSettingsDB.key == SETTING_KEY).first()
-        if row is None:
-            db.add(GlobalSettingsDB(key=SETTING_KEY, value=json.dumps(handles), last_updated=now))
-        else:
-            row.value = json.dumps(handles)
-            row.last_updated = now
+        _write_handles_row(db, row, handles)
         db.commit()
-    finally:
-        db.close()
     return handles
 
 
