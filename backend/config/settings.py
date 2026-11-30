@@ -141,6 +141,16 @@ class Settings(BaseSettings):
             raise ValueError(f"watch_poll_interval_hours must be at least 1, got {self.watch_poll_interval_hours}")
         return self
     
+    # The author's thread around a post (backend/author_thread.py), read
+    # once per Review after research and before the plan. Earlier posts: at
+    # most this many post lookups (1 read each) up the chain of self-replies;
+    # 0 reads none. Follow-ups: one recent search of this page size (X takes
+    # 10-100 and bills only the posts it returns). Worst case per Review and
+    # attempt: max_earlier + followup_page reads ($0.075 at the defaults).
+    author_thread_enabled: bool = True
+    author_thread_max_earlier: int = Field(default=5, ge=0, le=20)
+    author_thread_followup_page: int = Field(default=10, ge=10, le=100)
+
     # Daily read cap (ADR-0005: target ~300 posts/day across topics)
     # Set 2026-11-21: Cost is $0.005/post, so 300 posts = $1.50/day
     daily_post_read_cap: int = 300

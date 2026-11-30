@@ -119,7 +119,7 @@ async def test_topicwatch_budget_across_multiple_can():
         workflows=[TopicWatchWorkflow, ReviewWorkflow],
         activities=[
             x_activities.search_recent,
-            x_activities.lookup_post,
+            x_activities.lookup_post, x_activities.fetch_author_thread,
             x_activities.check_followup,
             reply_activities.research_post,
             reply_activities.plan_reply,

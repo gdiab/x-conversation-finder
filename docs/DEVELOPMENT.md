@@ -123,6 +123,7 @@ This runs all replay tests with fake adapters. No API keys needed.
 - `test_redraft_harness.py`: The offline redraft harness (issue #29) with fake adapters: no X calls, the database left unchanged, the workflow's redraft steps, the spend cap, a summary without text, and `--limit` counted after the skips (issue #34)
 - `test_research_post_quote.py`: issue #44. The research prompt asks for `post_problem_quote`, a quote of the post (between its markers, right before the keys) and never of the brief; the parse reads only that key into `ReplyFit.brief_problem_span`; a brief quote and a near quote are still `not_in_post`; histories recorded on main fd3f38e replay
 - `test_reach.py`: issue #49. The reach formula (values worked by hand from the documented formula, zero counts, missing or malformed metrics, huge accounts, caps, the follower floor, each input raising the score), the highlight level, the queue order, confidence unchanged, `store_card` storing the record, a removal dropping it (also on a late store and on a card read just before the removal), the worker-start backfill (also while a removal holds the write lock) and the column migration (also when the API and the worker race)
+- `test_author_thread.py`: Long posts and the author's thread. The HTTP adapter asks for `note_tweet` and keeps its whole text in search and lookup (X API v2 bodies, malformed `note_tweet` values fall back to `text`); a quote from past the cut passes the quote check. Which posts read the thread, the chain rules, caps and cycles; each X call reserved and settled under its own call index; a budget refusal or a last-attempt error stored as "not read"; a thread post whose removal is recorded neither read nor stored; the target's removal fails the step. The plan and both drafters get the thread, prompts of posts without one are unchanged, a thread post cannot close its block; the card shows it, the history holds none of its text, a removal drops it; Reviews recorded on main 698eb42 replay, and forcing the patch breaks them
 - `test_research_harness.py`: The offline research eval (issue #44) with fake adapters: no X calls, the database left unchanged, only posts that still have text, a removal stops the post, the spend cap, brief quotes counted, and a summary without text
 
 ### E2E Scripts
@@ -178,6 +179,7 @@ The scripts set `DATABASE_URL`, `TEMPORAL_HOST`, the adapters, the credentials a
 - `search_recent`: Search X for recent posts
 - `lookup_post`: Get full post details; also re-fetches the target post when the founder approves (see "Post removal" below)
 - `research_post`: Analyze post and gather evidence; code then checks the proposed reply features, computes confidence and applies the skip rules (`backend/gate/reply_fit.py`), so a skipped post is never drafted
+- `fetch_author_thread`: Read the author's own thread around the post (earlier self-replies, later follow-ups) after research passes and before the plan, within the X budget (see "Whole posts and the author's thread")
 - `plan_reply`: Plan the reply before drafting (reply type, target point in the post, whether to mention the product); code validates the plan, re-requests it once, then skips the post. Runs only for posts that passed the research-stage skip rules
 - `draft_reply`: Generate the draft, steered by the plan: assembled from segments, or written as free text (see "Draft modes")
 - `claim_gate` / `verify_edited_text`: The claim gate of an assembled draft, and the re-gate of a founder edit of one
@@ -278,6 +280,36 @@ Reach answers "how many people will see a reply here?". It is separate from conf
 - **Removal.** A removed post has no reach: the inputs include the author's follower count, which issue #35 removes. The removal clears `review_cards.reach`, and a later store of the card does not put it back.
 - **Existing databases.** The first database use in any process adds the `reach` column (`database._migrate_add_reach`; the worker never calls `init_db`). At worker start, `worker.prepare_database` stores a reach record on every card without one that has the metrics (`backfill_reach`). It runs in the worker, not the API, because removals run in the worker: an older worker still running after an API restart would not clear a score when it removes a post. Restart the worker with the API after upgrading; until then, cards stored by the older worker have no reach. At API start, the removal rules (`redact_recorded_removals`) also clear any reach left on a removed post.
 - **Known limit.** The counts are from the moment of search. A post found minutes after it was written has low counts and low reach, however far it spreads later. Re-fetching the counts would cost X reads and is out of scope.
+
+### Whole posts and the author's thread
+
+**Long posts.** X API v2 returns a post longer than 280 characters with only its first part in `text` (cut, with a `t.co` link to the post) and the whole text in `note_tweet.text`, and only when `tweet.fields` asks for `note_tweet`. `HttpXClient` asks for it in every read (search, lookup by id, the follow-up and thread searches) and sets `Post.text` to `note_tweet.text` when X returns one (`full_text` in `backend/adapters/http_x_client.py`). Every reader of the post uses `Post.text`: research and its quote check, the plan's target-point check, the drafters, the card and the stored post. Posts stored before this change keep the cut text; cards already drafted from it are not redrafted.
+
+**The author's thread.** A post found by search can be one part of a thread its author wrote. A Review started with only a post id (every Review a watch starts) runs `fetch_author_thread` after research passes and before the plan (`backend/author_thread.py`), guarded by the patch `author-thread-before-plan-v1`: Reviews recorded before it go from research straight to the plan, and replay that way. What it reads:
+
+- **Earlier posts**, only when the post replies to its own author (`in_reply_to_user_id` is the author's id and `referenced_tweets` names the parent): one post lookup per post up the chain of self-replies, at most `AUTHOR_THREAD_MAX_EARLIER` (default 5). The walk stops at the thread's first post, at a post that is gone or by someone else, or at the cap (the card then says earlier posts were not read).
+- **Later posts**, only when the post had replies when it was found (`reply_count > 0`): one recent search `conversation_id:<conversation> from:<author id>` with `since_id` the post, one page of `AUTHOR_THREAD_FOLLOWUP_PAGE` (default 10, X's minimum). Only the author's posts that continue the thread from the post are kept: each replies to the post or to a kept follow-up. A full page is marked as possibly incomplete. Recent search covers the last 7 days, and X returns the newest posts first, so in a very long thread the page can miss the posts right after the post.
+- **Neither**: no X call; the evidence records `not_in_thread`.
+
+The thread is stored on the Review's evidence (`Evidence.author_thread`, in `review_docs`), never in workflow history: the activity returns counts only. The plan, the written drafter and the assembled drafter get it as a block between `<<<THREAD` and `THREAD>>>`, after the post, with the posts oldest first and the post's place marked; the plan is told the target point must still be copied from the post, and the drafters to reply to the post, not to the thread. A post without thread posts gets exactly the prompt it had before. The checks are unchanged: the research quote and the plan's target point must be in the post itself, and the written check never sees the post or its thread. Research does not see the thread (it runs first, so a post that fails research costs no thread read). The card's "Original Post" box shows the earlier posts above the post and the follow-ups below it; the queue card says "In the author's thread: N before, M after".
+
+**Cost.** Every read goes through the X budget like `lookup_post` and `search_recent` (reserve, then settle to what X returned; a refused request is released), each call of an attempt under its own reservation (`call_index`). Per Review:
+
+| The post | X reads | Cost at $0.005 |
+|---|---|---|
+| Not a reply to its author, no replies | 0 (no call) | $0 |
+| Has replies, the author wrote nothing in the conversation since | 0 (X bills only posts returned) | $0 |
+| Replies to its author, thread of N earlier posts | min(N, 5) lookups | $0.005 per post |
+| The author wrote K posts in the conversation since the post | min(K, 10) returned, kept only if they continue the thread | $0.005 per post |
+| Worst case per attempt | 5 + 10 = 15 | $0.075 |
+
+A retried attempt reads again (each attempt is reserved on its own, as for every activity); a request X refused is released.
+
+**Failures.** When the budget refuses a read, the setting `AUTHOR_THREAD_ENABLED=false` turns the step off, or the last attempt fails, the activity stores the thread as `not_read` with the error's type and succeeds; the card says the plan and draft saw the post alone. If the step fails in a way it cannot record (its last attempt times out), the Review drafts without a thread. Only the target post's own removal (`PostRemoved`) ends the Review, as at every step.
+
+**Removal.** A thread post whose removal is recorded is treated as gone, without an X read, and its text is never stored. A removal of the target post deletes the thread from the evidence document and redacts it on every card of the post (`redact_author_thread`: only the status stays, with `text_removed`). Thread posts are not re-checked on X later (like pending cards' posts): a thread post its author deletes keeps its text on the card until the target post's removal is recorded.
+
+**Reviews whose input carries the post** (recorded before issue #23) are not changed; none runs on the live server.
 
 ### Redraft harness (issue #29)
 

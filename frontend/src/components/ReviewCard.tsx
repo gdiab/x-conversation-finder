@@ -13,6 +13,7 @@ import { ReplyFitPanel } from './ReplyFitPanel';
 import { ReplyPlanPanel } from './ReplyPlanPanel';
 import { SentenceCheckList } from './SentenceCheckList';
 import { HighReachBadge, ReachCounts } from './ReachSummary';
+import { AuthorThreadNote, AuthorThreadPosts, threadPostCount, threadSummary } from './AuthorThread';
 
 interface ReviewCardProps {
   card: ReviewCardType;
@@ -122,6 +123,11 @@ export function ReviewCard({ card, onUpdate }: ReviewCardProps) {
   // that still has them (a stale response) does not show them once removed.
   const author = textRemoved ? undefined : card.post.author;
   const postUrl = textRemoved ? null : safeHttpsUrl(card.post.url);
+  // The author's thread around the post; a removal takes it with the post
+  const thread = textRemoved ? null : card.evidence.author_thread;
+  const { earlier: threadEarlier, later: threadLater } = threadPostCount(thread);
+  const inThread = threadEarlier + threadLater > 0;
+  const threadNote = threadSummary(thread);
   useEffect(() => {
     if (textRemoved) {
       setIsEditing(false);
@@ -380,15 +386,21 @@ export function ReviewCard({ card, onUpdate }: ReviewCardProps) {
                   {author.name} (@{author.username})
                 </div>
               )}
+              <AuthorThreadPosts thread={thread} position="earlier" />
               {card.post.text_removed ? (
                 <div className="rq-post__removed">
-                  Post removed: it was deleted or is no longer visible on X, so its text, its author, and the research and edits quoting it were removed.
+                  Post removed: it was deleted or is no longer visible on X, so its text, its author, its thread, and the research and edits quoting it were removed.
                 </div>
               ) : (
-                <div className="rq-post__text">{card.post.text}</div>
+                <div className={inThread ? 'rq-thread__matched' : undefined} data-slot="matched-post">
+                  {inThread && <div className="app-label">The post this reply answers</div>}
+                  <div className="rq-post__text">{card.post.text}</div>
+                </div>
               )}
+              <AuthorThreadPosts thread={thread} position="later" />
               <ReachCounts card={card} showFollowers={!!author} className="rq-post__counts" />
             </div>
+            <AuthorThreadNote thread={thread} />
             {postUrl && (
               <a href={postUrl} target="_blank" rel="noopener noreferrer" className="app-link">
                 View on X →
@@ -1022,6 +1034,7 @@ export function ReviewCard({ card, onUpdate }: ReviewCardProps) {
 
       <div className="rq-card__block">
         <span className="app-label">Post</span>
+        {threadNote && <span className="app-muted rq-card__thread"> · {threadNote}</span>}
         {card.post.text_removed ? (
           <p className="rq-card__post rq-card__post--removed">Post removed</p>
         ) : (

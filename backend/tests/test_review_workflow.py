@@ -31,7 +31,7 @@ async def test_review_workflow_approve(make_review_input, x_activities, reply_ac
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -91,7 +91,7 @@ async def test_review_workflow_skip(make_review_input, x_activities, reply_activ
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -133,7 +133,7 @@ async def test_review_workflow_nudge(make_review_input, x_activities, reply_acti
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -196,7 +196,7 @@ async def test_review_workflow_timeout(make_review_input, x_activities, reply_ac
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -232,7 +232,7 @@ async def test_review_workflow_low_confidence(make_review_input, x_activities, r
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -268,7 +268,7 @@ async def test_review_workflow_approved_not_confirmed(make_review_input, x_activ
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -314,7 +314,7 @@ async def test_review_workflow_confirm_posted_invalid_url(make_review_input, x_a
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -372,7 +372,7 @@ async def test_review_workflow_duplicate_approve_ignored(make_review_input, x_ac
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -525,7 +525,7 @@ async def test_review_workflow_claim_gate_regenerate_then_skip(make_review_input
                 claim_gate,  # Use REAL claim gate (R3-B2)
                 store_card,
                 update_card,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
             ],
         ):
@@ -666,7 +666,7 @@ async def test_review_workflow_gate_fail_redraft_fail_skipped_full_evidence(make
                 claim_gate,
                 store_card,
                 update_card,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
             ],
         ):
@@ -752,7 +752,7 @@ async def test_review_workflow_confirm_posted_with_post_1005(x_activities, reply
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -843,7 +843,7 @@ async def test_review_workflow_url_validation_on_approve_and_confirm(make_review
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -954,7 +954,7 @@ async def test_confirm_posted_accepts_only_a_direct_reply_by_the_account(make_re
             workflows=[ReviewWorkflow],
             activities=[
                 x_acts.search_recent,
-                x_acts.lookup_post,
+                x_acts.lookup_post, x_acts.fetch_author_thread,
                 x_acts.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -1116,7 +1116,7 @@ async def test_a_watch_without_an_account_confirms_no_reply(make_review_input, x
             task_queue="test",
             workflows=[ReviewWorkflow],
             activities=[
-                x_activities.lookup_post, x_activities.check_followup,
+                x_activities.lookup_post, x_activities.fetch_author_thread, x_activities.check_followup,
                 reply_activities.research_post, reply_activities.plan_reply, reply_activities.draft_reply,
                 claim_gate, store_card, update_card,
             ],

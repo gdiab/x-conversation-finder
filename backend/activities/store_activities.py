@@ -283,6 +283,9 @@ def redact_post_text_copies(evidence_data: Optional[Dict[str, Any]]) -> Dict[str
     - issue #12: a written draft's text, its sentence checks' sentences and
       reasons, and the drafter's hints (_redact_draft). The card's edited-text
       results live outside the evidence: redact_removed_card covers them.
+    - the author's thread around the post (author_thread): the author's other
+      posts, with their text and URLs (which hold the author's handle), go
+      as a whole; only the status stays, marked removed.
     Pure and deterministic (the workflow calls it from a query).
     """
     from backend.models.reply_plan import REPLY_TYPES
@@ -328,7 +331,18 @@ def redact_post_text_copies(evidence_data: Optional[Dict[str, Any]]) -> Dict[str
         evidence_data["draft"] = draft
     if evidence_data.get("skip_reason"):
         evidence_data["skip_reason"] = redact_skip_reason(evidence_data["skip_reason"])
+    if "author_thread" in evidence_data:
+        evidence_data["author_thread"] = redact_author_thread(evidence_data["author_thread"])
     return evidence_data
+
+
+def redact_author_thread(thread: Any) -> Optional[Dict[str, Any]]:
+    """An evidence's author_thread after a removal: no post of the thread is
+    kept (their text and URLs), only that a thread was there. An allowlist,
+    so a field added later is dropped until listed here."""
+    if not isinstance(thread, dict):
+        return None
+    return {"status": thread.get("status"), "earlier": [], "later": [], "text_removed": True}
 
 
 def redact_removed_card(card: Dict[str, Any]) -> Dict[str, Any]:

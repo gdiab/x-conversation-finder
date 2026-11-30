@@ -29,7 +29,7 @@ async def test_review_workflow_replay(make_review_input, x_activities, reply_act
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -92,7 +92,7 @@ async def test_topic_watch_workflow_replay(product_brief, x_activities, reply_ac
             workflows=[TopicWatchWorkflow, ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -155,7 +155,7 @@ async def test_review_workflow_replay_with_skip(make_review_input, x_activities,
             workflows=[ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,

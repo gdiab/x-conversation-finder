@@ -6,6 +6,7 @@ from .x_activities import (
     SearchRecentOutput,
     LookupPostInput,
     CheckFollowupInput,
+    FetchAuthorThreadInput,
     NotifyInput,
 )
 from .reply_activities import (
@@ -38,6 +39,7 @@ __all__ = [
     "XActivities",
     "SearchRecentInput",
     "SearchRecentOutput",
+    "FetchAuthorThreadInput",
     "LookupPostInput",
     "CheckFollowupInput",
     "NotifyInput",

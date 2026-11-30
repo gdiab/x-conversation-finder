@@ -39,6 +39,8 @@ def build_activities(x_client, reply_agent, claim_checker, draft_mode=None) -> l
         x_activities.lookup_post,
         x_activities.check_followup,
         x_activities.notify,
+        # The author's thread around the post, read before the plan
+        x_activities.fetch_author_thread,
         reply_activities.research_post,
         reply_activities.plan_reply,
         reply_activities.draft_reply,

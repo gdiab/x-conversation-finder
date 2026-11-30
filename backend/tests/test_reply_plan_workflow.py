@@ -59,7 +59,7 @@ def _worker(env, x_activities, agent):
         task_queue="test",
         workflows=[ReviewWorkflow],
         activities=[
-            x_activities.lookup_post,
+            x_activities.lookup_post, x_activities.fetch_author_thread,
             x_activities.check_followup,
             reply_activities.research_post,
             reply_activities.plan_reply,
@@ -114,12 +114,13 @@ async def test_plan_is_produced_stored_and_passed_to_draft(make_review_input, x_
 
             history = await handle.fetch_history()
             # issue #23: a Review started with only a post id is always new,
-            # so its plan step needs no patch marker; the step is scheduled
+            # so its plan step needs no patch marker; the step is scheduled,
+            # after the author's thread is read
             scheduled = [
                 e.activity_task_scheduled_event_attributes.activity_type.name
                 for e in history.events if e.HasField("activity_task_scheduled_event_attributes")
             ]
-            assert scheduled[:2] == ["research_post", "plan_reply"]
+            assert scheduled[:3] == ["research_post", "fetch_author_thread", "plan_reply"]
 
             await Replayer(workflows=[ReviewWorkflow]).replay_workflow(history)
 
@@ -569,7 +570,7 @@ async def test_reply_404_fails_confirmation_and_keeps_target_post(make_review_in
             task_queue="test",
             workflows=[ReviewWorkflow],
             activities=[
-                x_acts.lookup_post, x_acts.check_followup,
+                x_acts.lookup_post, x_acts.fetch_author_thread, x_acts.check_followup,
                 reply_acts.research_post, reply_acts.plan_reply, reply_acts.draft_reply,
                 claim_gate, store_card, update_card, delete_post_text,
             ],
@@ -692,7 +693,7 @@ async def test_failed_confirmation_can_be_retried_with_same_request_id(make_revi
             task_queue="test",
             workflows=[ReviewWorkflow],
             activities=[
-                x_acts.lookup_post, x_acts.check_followup,
+                x_acts.lookup_post, x_acts.fetch_author_thread, x_acts.check_followup,
                 reply_acts.research_post, reply_acts.plan_reply, reply_acts.draft_reply,
                 claim_gate, store_card, update_card, delete_post_text,
             ],
@@ -789,7 +790,7 @@ async def test_legacy_reply_404_branch_still_deletes_and_redacts_query(make_revi
             task_queue="test",
             workflows=[ReviewWorkflow],
             activities=[
-                x_acts.lookup_post, x_acts.check_followup,
+                x_acts.lookup_post, x_acts.fetch_author_thread, x_acts.check_followup,
                 reply_acts.research_post, reply_acts.plan_reply, reply_acts.draft_reply,
                 claim_gate, store_card, update_card, delete_post_text,
             ],

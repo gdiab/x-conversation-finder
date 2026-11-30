@@ -1,6 +1,16 @@
 """Data models for the X conversation finder."""
 
-from .evidence import Evidence, FounderMaterial, Claim, Segment, ClaimGateResult, Draft, ReplyFit
+from .evidence import (
+    AuthorThread,
+    Claim,
+    ClaimGateResult,
+    Draft,
+    Evidence,
+    FounderMaterial,
+    ReplyFit,
+    Segment,
+    ThreadPost,
+)
 from .post import Post, Author
 from .review import ReviewCard, SentenceGateResult
 from .reply_plan import ReplyPlan, REPLY_TYPES
@@ -24,6 +34,8 @@ __all__ = [
     "ClaimGateResult",
     "Draft",
     "ReplyFit",
+    "AuthorThread",
+    "ThreadPost",
     "Post",
     "Author",
     "ReviewCard",

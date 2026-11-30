@@ -111,12 +111,16 @@ class FakeXClient(XClientPort):
             else:
                 terms.append(term)
 
-        # Handle conversation_id:X and in_reply_to_tweet_id:X query syntax
-        if len(terms) == 1 and terms[0].startswith("conversation_id:"):
-            conversation_id = terms[0].split(":", 1)[1].strip()
+        # Handle conversation_id:X (optionally with from:<user id or handle>,
+        # as fetch_author_thread searches) and in_reply_to_tweet_id:X
+        conversation = [t for t in terms if t.startswith("conversation_id:")]
+        authors = [t.split(":", 1)[1].strip().lower() for t in terms if t.startswith("from:")]
+        if len(conversation) == 1 and len(terms) == 1 + len(authors) and len(authors) <= 1:
+            conversation_id = conversation[0].split(":", 1)[1].strip()
             matching = [
                 p for p in self.posts_database
                 if p.conversation_id == conversation_id
+                and (not authors or authors[0] in (p.author.id.lower(), p.author.username.lower()))
             ]
         elif len(terms) == 1 and terms[0].startswith("in_reply_to_tweet_id:"):
             # As on X: the direct replies to that post
