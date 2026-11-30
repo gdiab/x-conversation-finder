@@ -106,7 +106,7 @@ def api_client(monkeypatch):
     the database, does not run); each test points it at its test server."""
     def _make(temporal_client):
         monkeypatch.setattr(api, "temporal_client", temporal_client)
-        return httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test")
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://localhost:8000")
 
     return _make
 

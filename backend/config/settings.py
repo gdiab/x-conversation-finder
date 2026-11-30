@@ -5,8 +5,8 @@ from typing import Optional
 from pathlib import Path
 import os
 
-from pydantic_settings import BaseSettings
-from pydantic import field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator, model_validator
 
 from backend.config.confidence import CONFIDENCE_THRESHOLD
 
@@ -37,8 +37,10 @@ class Settings(BaseSettings):
     temporal_namespace: str = "default"
     
     # API
-    api_host: str = "0.0.0.0"
+    api_host: str = "127.0.0.1"
     api_port: int = 8000
+    api_reload: bool = False
+    suggest_rate_limit_per_min: int = Field(default=10, ge=0)
     
     # Budget limits
     daily_spend_limit_usd: float = 5.0
@@ -183,9 +185,10 @@ class Settings(BaseSettings):
     x_client_adapter: str = "fake"
     reply_agent_adapter: str = "fake"
     
-    class Config:
-        env_file = ".env"
-        case_sensitive = False
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        case_sensitive=False,
+    )
 
 
 @lru_cache()

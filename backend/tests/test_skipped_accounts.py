@@ -262,7 +262,7 @@ async def test_the_fake_client_still_reads_a_wrapped_conversation_query():
 
 @pytest.fixture
 def http():
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://localhost:8000")
 
 
 @pytest.mark.asyncio

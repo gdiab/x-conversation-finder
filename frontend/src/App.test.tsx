@@ -166,6 +166,51 @@ describe('App review queue', () => {
     expect(await screen.findByRole('heading', { name: 'Review Queue (1)' })).toBeInTheDocument();
     expect(listReviewsMock).toHaveBeenCalledTimes(2);
   });
+
+  it('pauses polling while hidden and refreshes immediately when visible again', async () => {
+    vi.useFakeTimers();
+    let visibilityState: DocumentVisibilityState = 'visible';
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibilityState,
+    });
+    try {
+      serve([makeCard()]);
+      render(<App />);
+      await act(async () => {});
+      expect(listReviewsMock).toHaveBeenCalledTimes(1);
+
+      // Hide the tab: polling stops even as multiple 30s intervals pass
+      visibilityState = 'hidden';
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(90000);
+      });
+      expect(listReviewsMock).toHaveBeenCalledTimes(1);
+
+      // Return to the tab: refreshes immediately and resumes 30s polling
+      visibilityState = 'visible';
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(listReviewsMock).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        vi.advanceTimersByTime(30000);
+      });
+      expect(listReviewsMock).toHaveBeenCalledTimes(3);
+    } finally {
+      if (descriptor) {
+        Object.defineProperty(document, 'visibilityState', descriptor);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('App review detail view (issue #50)', () => {
