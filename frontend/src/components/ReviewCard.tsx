@@ -154,7 +154,7 @@ export function ReviewCard({ card, onUpdate }: ReviewCardProps) {
     
     try {
       // No draft shown means nothing to approve; the server refuses '' as changed
-      await approveReview(card.workflow_id, postedUrl, approveRequestId.current, postAnyway, {
+      await approveReview(card.workflow_id, postedUrl.trim(), approveRequestId.current, postAnyway, {
         text: card.evidence.draft?.text ?? '',
         gateState: card.edited_text_gate_state,
       });
@@ -307,7 +307,7 @@ export function ReviewCard({ card, onUpdate }: ReviewCardProps) {
     setNotice(null);
     
     try {
-      await confirmPostedReview(card.workflow_id, replyUrl, confirmRequestId.current);
+      await confirmPostedReview(card.workflow_id, replyUrl.trim(), confirmRequestId.current);
       confirmRequestId.current = null; // Reset for next action
       onUpdate();
     } catch (err) {

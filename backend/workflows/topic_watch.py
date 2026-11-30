@@ -16,7 +16,19 @@ import asyncio
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.exceptions import ActivityError, ApplicationError, WorkflowAlreadyStartedError
+
+# Patch id: pause until the next poll when daily X budget is exhausted
+# instead of permanently failing the long-lived watch workflow.
+PAUSE_ON_BUDGET_EXCEEDED_PATCH_ID = "pause-on-budget-exceeded-v1"
+
+
+def _is_budget_exceeded(error: Exception) -> bool:
+    """True when an activity failed with non-retryable BudgetExceeded."""
+    if not isinstance(error, ActivityError):
+        return False
+    cause = error.cause
+    return isinstance(cause, ApplicationError) and cause.type == "BudgetExceeded"
 
 with workflow.unsafe.imports_passed_through():
     from backend.activities import SearchRecentInput, SearchRecentOutput
@@ -208,9 +220,14 @@ class TopicWatchWorkflow:
                     seen_post_ids = seen_post_ids[-1000:]
             
             except Exception as e:
-                workflow.logger.error(f"Search failed: {e}")
-                # Re-raise to fail the workflow - don't continue silently
-                raise
+                if _is_budget_exceeded(e) and workflow.patched(PAUSE_ON_BUDGET_EXCEEDED_PATCH_ID):
+                    workflow.logger.warning(
+                        f"Daily budget exceeded during search; pausing until next poll: {e.cause}"
+                    )
+                else:
+                    workflow.logger.error(f"Search failed: {e}")
+                    # Re-raise to fail the workflow - don't continue silently
+                    raise
 
             workflow.logger.info(f"Iteration {iteration}: sleeping {poll_interval_hours}h")
 
