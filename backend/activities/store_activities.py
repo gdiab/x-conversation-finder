@@ -1104,10 +1104,19 @@ def drop_thread_posts(evidence_data: Any, removed_ids: Any) -> Optional[Dict[str
         return None
     result = {**evidence_data, "author_thread": changed}
     plan = result.get("reply_plan")
-    if isinstance(plan, dict) and plan.get("mention_product_reason"):
-        result["reply_plan"] = {**plan, "mention_product_reason": POST_TEXT_REMOVED}
+    if isinstance(plan, dict):
+        plan = dict(plan)
+        if plan.get("mention_product_reason"):
+            plan["mention_product_reason"] = POST_TEXT_REMOVED
+        # Code checked the target point against the matched post only when
+        # the plan passed; a rejected plan's target point may quote the thread
+        if result.get("reply_plan_errors") and plan.get("target_point"):
+            plan["target_point"] = POST_TEXT_REMOVED
+        result["reply_plan"] = plan
     if isinstance(result.get("draft"), dict):
         result["draft"] = _redact_draft(result["draft"], result.get("founder_materials"))
+    if result.get("skip_reason"):
+        result["skip_reason"] = redact_skip_reason(result["skip_reason"])
     return result
 
 
@@ -1139,6 +1148,8 @@ def _drop_card_thread_posts(card: ReviewCardDB, evidence: Dict[str, Any]) -> Non
     edit results quote the draft and go with it, as in redact_removed_card."""
     card.evidence_data = evidence
     flag_modified(card, "evidence_data")
+    # A failed-check skip reason quotes the draft
+    card.skip_reason = redact_skip_reason(card.skip_reason)
     for key, redact in (
         ("edited_text_gate_results", redact_edit_results),
         ("post_anyway_failing_sentences", redact_failing_sentences),

@@ -911,6 +911,24 @@ async def test_a_removal_recorded_while_the_thread_is_read_is_not_stored():
     assert LATER_TEXT not in json.dumps(dataclasses.asdict(thread))
 
 
+def test_dropping_a_thread_post_redacts_a_gate_skip_reason_and_a_rejected_target_point():
+    from backend.activities.store_activities import POST_TEXT_REMOVED, drop_thread_posts
+    from backend.models.review import evidence_to_dict
+
+    evidence = evidence_to_dict(dataclasses.replace(
+        _thread_evidence(),
+        reply_plan=dataclasses.replace(_plan(), target_point=SECOND_TEXT),
+        reply_plan_errors=["target_point is not in the post"],
+        skip_reason=f"Not enough evidence: '{SECOND_TEXT}': unsupported",
+    ))
+    dropped = drop_thread_posts(evidence, ["3002"])
+    assert dropped["reply_plan"]["target_point"] == POST_TEXT_REMOVED
+    assert SECOND_TEXT not in json.dumps(dropped)
+    # A plan that passed keeps its target point (code checked it is the post's)
+    passed = evidence_to_dict(dataclasses.replace(_thread_evidence(), reply_plan=_plan()))
+    assert drop_thread_posts(passed, ["3002"])["reply_plan"]["target_point"] == MATCHED_TEXT
+
+
 class GoneAfterFlagClient(ThreadXClient):
     """The target post goes away once the card is stored."""
 
