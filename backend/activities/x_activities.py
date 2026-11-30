@@ -115,9 +115,34 @@ class CheckFollowupInput:
     store_on_card: bool = False
 
 
-def _removed_ids(post_ids: List[str]) -> set:
-    """The ids among post_ids whose removal is recorded (issue #22)."""
-    return {post_id for post_id in post_ids if post_removal_recorded(post_id)}
+def _store_author_thread(workflow_id: str, post_id: str, thread: AuthorThread, what: str) -> None:
+    """Store the thread on the Review's evidence, in one write transaction
+    with the removal check: a thread post whose removal was recorded while
+    the thread was read is dropped here (delete_post_text takes the same
+    lock, and drops it from threads already stored)."""
+    from sqlalchemy import text as sql_text
+    from backend.database import get_db
+
+    with review_docs.text_safe_db_errors():
+        db = get_db()
+        try:
+            db.execute(sql_text("BEGIN IMMEDIATE"))
+            removed = {
+                p.id for p in thread.earlier + thread.later if review_docs._post_removed(db, p.id)
+            }
+            if removed:
+                if any(p.id in removed for p in thread.earlier):
+                    thread.earlier_complete = False
+                if any(p.id in removed for p in thread.later):
+                    thread.later_complete = False
+                thread.earlier = [p for p in thread.earlier if p.id not in removed]
+                thread.later = [p for p in thread.later if p.id not in removed]
+            evidence = review_docs.load_doc_in(db, workflow_id, post_id, review_docs.EVIDENCE_SLOT, Evidence)
+            evidence.author_thread = thread
+            review_docs.save_doc_in(db, workflow_id, post_id, review_docs.EVIDENCE_SLOT, evidence)
+            db.commit()
+        finally:
+            db.close()
 
 
 def _normalize_handle(handle: str) -> str:
@@ -534,12 +559,9 @@ class XActivities:
                     lambda result: result.billable_reads,
                 )
                 billed[0] += result.billable_reads
-                removed = await asyncio.to_thread(_removed_ids, [p.id for p in result.posts])
-                return SearchResult(
-                    posts=[p for p in result.posts if p.id not in removed],
-                    newest_id=result.newest_id,
-                    billable_reads=result.billable_reads,
-                )
+                # A returned post whose removal is recorded is dropped when the
+                # thread is stored (_store_author_thread), which marks its side
+                return result
 
             try:
                 thread = await read_author_thread(
@@ -564,12 +586,7 @@ class XActivities:
                 activity.logger.warning(f"Author thread of post {post.id} not read: {reason}")
                 thread = AuthorThread(status=THREAD_NOT_READ, not_read_reason=reason, x_reads=billed[0])
 
-        def store() -> None:
-            evidence = review_docs.load_doc(workflow_id, post.id, review_docs.EVIDENCE_SLOT, Evidence, what)
-            evidence.author_thread = thread
-            review_docs.save_doc(workflow_id, post.id, review_docs.EVIDENCE_SLOT, evidence)
-
-        await asyncio.to_thread(store)
+        await asyncio.to_thread(_store_author_thread, workflow_id, post.id, thread, what)
         activity.logger.info(
             f"Author thread of post {post.id}: {thread.status}, {len(thread.earlier)} earlier, "
             f"{len(thread.later)} later, {thread.x_reads} X reads"

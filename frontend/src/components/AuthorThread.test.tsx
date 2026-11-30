@@ -67,8 +67,19 @@ describe('AuthorThread', () => {
         <AuthorThreadPosts thread={makeThread({ later_complete: false })} position="later" />
       </>,
     );
-    expect(screen.getByText('Earlier posts of the thread were not read.')).toBeInTheDocument();
+    expect(screen.getByText('Earlier posts of the thread were not all read.')).toBeInTheDocument();
     expect(screen.getByText('Later posts of the thread may not all be shown.')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['earlier', { earlier: [], earlier_complete: false }, 'Earlier posts of the thread were not all read.'],
+    ['later', { later: [], later_complete: false }, 'Later posts of the thread may not all be shown.'],
+  ])('says a side was not read in full even when it kept no post (%s)', (_side, overrides, note) => {
+    const thread = makeThread({ earlier: [], later: [], ...overrides });
+    const dialog = openCard(thread);
+    expect(dialog.getByText(note)).toBeInTheDocument();
+    expect(dialog.getByText('The post this reply answers')).toBeInTheDocument();
+    expect(threadSummary(thread)).toBe("In the author's thread: not all of it read");
   });
 
   it('says when the thread could not be read', () => {

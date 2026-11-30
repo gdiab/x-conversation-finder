@@ -1066,6 +1066,50 @@ def redact_recorded_removals() -> RecordedRemovals:
     return RecordedRemovals(changed=changed, checkpoint_pending=pending)
 
 
+def drop_thread_post(evidence_data: Any, post_id: str) -> Optional[Dict[str, Any]]:
+    """An evidence dict without `post_id` in its author_thread, or None when
+    the post is not in it. The side it left is marked incomplete, so the card
+    and the prompts say the thread is missing a post."""
+    if not isinstance(evidence_data, dict):
+        return None
+    thread = evidence_data.get("author_thread")
+    if not isinstance(thread, dict):
+        return None
+    changed = dict(thread)
+    found = False
+    for side, complete in (("earlier", "earlier_complete"), ("later", "later_complete")):
+        posts = thread.get(side)
+        if not isinstance(posts, list):
+            continue
+        kept = [p for p in posts if not (isinstance(p, dict) and str(p.get("id")) == str(post_id))]
+        if len(kept) != len(posts):
+            changed[side] = kept
+            changed[complete] = False
+            found = True
+    return {**evidence_data, "author_thread": changed} if found else None
+
+
+def remove_thread_copies(db, post_id: str) -> None:
+    """Removal duty for a post that is also part of other posts' author
+    threads: inside delete_post_text's transaction, drop it from every
+    stored card's evidence and every working document that holds a thread
+    (the evidence slot and each draft attempt's copy of it)."""
+    from backend.database import ReviewDocDB
+
+    has_thread = func.json_extract(ReviewCardDB.evidence_data, "$.author_thread").isnot(None)
+    for card in db.query(ReviewCardDB).filter(has_thread):
+        evidence = drop_thread_post(card.evidence_data, post_id)
+        if evidence is not None:
+            card.evidence_data = evidence
+            flag_modified(card, "evidence_data")
+    doc_has_thread = func.json_extract(ReviewDocDB.data, "$.author_thread").isnot(None)
+    for doc in db.query(ReviewDocDB).filter(doc_has_thread):
+        data = drop_thread_post(doc.data, post_id)
+        if data is not None:
+            doc.data = data
+            flag_modified(doc, "data")
+
+
 def _remove_card_post_text(card_db: ReviewCardDB) -> None:
     """Replace a stored card's post text, author and URL, and every copy of
     the text on the card."""
@@ -1113,6 +1157,8 @@ def _delete_post_text_in_transaction(input: DeletePostTextInput) -> bool:
         post_id = input.post_id or ((card_db.post_data or {}).get("id") if card_db else None)
         if post_id:
             remove_post_docs(db, post_id, [c.workflow_id for c in cards])
+            # The post may also be stored in other posts' author threads
+            remove_thread_copies(db, post_id)
         
         db.commit()
     finally:

@@ -90,7 +90,9 @@ async def read_author_thread(
     metered calls: they reserve and settle each read in the X budget, raise
     when the budget refuses, and count the reads (the caller sets x_reads).
     """
-    want_earlier = replies_to_own_author(post) and max_earlier > 0
+    # With max_earlier 0 the post is still in a thread: the walk below reads
+    # nothing and marks the earlier side incomplete
+    want_earlier = replies_to_own_author(post)
     want_later = may_have_followups(post)
     if not (want_earlier or want_later):
         return AuthorThread(status=THREAD_NOT_IN_THREAD, rule_version=AUTHOR_THREAD_RULE_VERSION)

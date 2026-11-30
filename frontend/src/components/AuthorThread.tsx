@@ -26,15 +26,28 @@ export function threadPostCount(thread: AuthorThread | null | undefined): { earl
   return { earlier: thread.earlier?.length ?? 0, later: thread.later?.length ?? 0 };
 }
 
+function incomplete(thread: AuthorThread | null | undefined, position: 'earlier' | 'later'): boolean {
+  if (!thread || thread.status !== 'read') return false;
+  return position === 'earlier' ? thread.earlier_complete === false : thread.later_complete === false;
+}
+
+/** Whether the post is shown as part of the author's thread: posts around
+ * it were kept, or a side of the thread could not be read in full. */
+export function threadShown(thread: AuthorThread | null | undefined): boolean {
+  const { earlier, later } = threadPostCount(thread);
+  return earlier + later > 0 || incomplete(thread, 'earlier') || incomplete(thread, 'later');
+}
+
 /** A short label for a card in the queue: "2 before, 1 after" (empty without a thread). */
 export function threadSummary(thread: AuthorThread | null | undefined): string {
-  const { earlier, later } = threadPostCount(thread);
-  if (earlier + later === 0) {
+  if (!threadShown(thread)) {
     return '';
   }
+  const { earlier, later } = threadPostCount(thread);
   const parts = [];
   if (earlier) parts.push(`${earlier} before`);
   if (later) parts.push(`${later} after`);
+  if (incomplete(thread, 'earlier') || incomplete(thread, 'later')) parts.push('not all of it read');
   return `In the author's thread: ${parts.join(', ')}`;
 }
 
@@ -46,36 +59,38 @@ interface ThreadPostsProps {
 /** The author's posts before (or after) the matched post, oldest first. */
 export function AuthorThreadPosts({ thread, position }: ThreadPostsProps) {
   const { earlier, later } = threadPostCount(thread);
-  if (!thread || (position === 'earlier' ? earlier : later) === 0) {
+  const missing = incomplete(thread, position);
+  if (!thread || ((position === 'earlier' ? earlier : later) === 0 && !missing)) {
     return null;
   }
-  const posts: ThreadPost[] = position === 'earlier' ? thread.earlier : thread.later;
-  const incomplete = position === 'earlier' ? thread.earlier_complete === false : thread.later_complete === false;
+  const posts: ThreadPost[] = (position === 'earlier' ? thread.earlier : thread.later) ?? [];
   const label = position === 'earlier' ? 'Earlier in the thread' : 'Later in the thread';
   return (
     <div className={`rq-thread rq-thread--${position}`} data-slot={`thread-${position}`}>
       <div className="app-label">{label}</div>
-      {position === 'earlier' && incomplete && (
-        <div className="ev-note">Earlier posts of the thread were not read.</div>
+      {position === 'earlier' && missing && (
+        <div className="ev-note">Earlier posts of the thread were not all read.</div>
       )}
-      <ol className="rq-thread__list">
-        {posts.map((post) => (
-          <li key={post.id} className="rq-thread__post">
-            <div className="rq-post__text">{post.text}</div>
-            {threadPostUrl(post.url) && (
-              <a
-                href={threadPostUrl(post.url) ?? undefined}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="app-link rq-thread__link"
-              >
-                View on X →
-              </a>
-            )}
-          </li>
-        ))}
-      </ol>
-      {position === 'later' && incomplete && (
+      {posts.length > 0 && (
+        <ol className="rq-thread__list">
+          {posts.map((post) => (
+            <li key={post.id} className="rq-thread__post">
+              <div className="rq-post__text">{post.text}</div>
+              {threadPostUrl(post.url) && (
+                <a
+                  href={threadPostUrl(post.url) ?? undefined}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="app-link rq-thread__link"
+                >
+                  View on X →
+                </a>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
+      {position === 'later' && missing && (
         <div className="ev-note">Later posts of the thread may not all be shown.</div>
       )}
     </div>

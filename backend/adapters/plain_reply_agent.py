@@ -150,10 +150,13 @@ THREAD_USE_ASSEMBLED = (
 def author_thread_for_prompt(evidence: Optional[Evidence], use: str) -> str:
     """The author's own thread around the post, as a prompt block: the posts
     before it and after it, oldest first, between THREAD_START and
-    THREAD_END. Empty when there is no thread (none read, or none found),
-    so the prompt of such a post is unchanged."""
+    THREAD_END, and which side was not read in full. Empty when there is no
+    thread (none read, or a read that found nothing and missed nothing), so
+    the prompt of such a post is unchanged."""
     thread = getattr(evidence, "author_thread", None) if evidence is not None else None
-    if thread is None or thread.status != THREAD_READ or not (thread.earlier or thread.later):
+    if thread is None or thread.status != THREAD_READ:
+        return ""
+    if not (thread.earlier or thread.later) and thread.earlier_complete and thread.later_complete:
         return ""
     parts = []
     if not thread.earlier_complete:

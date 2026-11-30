@@ -13,7 +13,7 @@ import { ReplyFitPanel } from './ReplyFitPanel';
 import { ReplyPlanPanel } from './ReplyPlanPanel';
 import { SentenceCheckList } from './SentenceCheckList';
 import { HighReachBadge, ReachCounts } from './ReachSummary';
-import { AuthorThreadNote, AuthorThreadPosts, threadPostCount, threadSummary } from './AuthorThread';
+import { AuthorThreadNote, AuthorThreadPosts, threadShown, threadSummary } from './AuthorThread';
 
 interface ReviewCardProps {
   card: ReviewCardType;
@@ -125,8 +125,7 @@ export function ReviewCard({ card, onUpdate }: ReviewCardProps) {
   const postUrl = textRemoved ? null : safeHttpsUrl(card.post.url);
   // The author's thread around the post; a removal takes it with the post
   const thread = textRemoved ? null : card.evidence.author_thread;
-  const { earlier: threadEarlier, later: threadLater } = threadPostCount(thread);
-  const inThread = threadEarlier + threadLater > 0;
+  const inThread = threadShown(thread);
   const threadNote = threadSummary(thread);
   useEffect(() => {
     if (textRemoved) {

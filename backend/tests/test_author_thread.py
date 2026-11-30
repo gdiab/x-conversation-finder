@@ -301,11 +301,17 @@ async def test_the_earlier_walk_stops_at_the_cap():
 
 
 @pytest.mark.asyncio
-async def test_max_earlier_zero_reads_no_earlier_post():
+async def test_max_earlier_zero_reads_no_earlier_post_and_says_so():
     client = ThreadXClient()
     thread = await read_author_thread(_matched(), *_reader(client), max_earlier=0, followup_page=10)
     assert client.lookups == [] and thread.earlier == []
+    assert not thread.earlier_complete
     assert [p.id for p in thread.later] == ["3004", "3006"]
+    # A self-reply without replies is still in a thread, read in part
+    alone = dataclasses.replace(_matched(), reply_count=0)
+    thread = await read_author_thread(alone, *_reader(client), max_earlier=0, followup_page=10)
+    assert thread.status == THREAD_READ and not thread.earlier_complete
+    assert client.lookups == [] and client.searches == [(followup_query(_matched()), "3003", 10)]
 
 
 @pytest.mark.asyncio
@@ -476,8 +482,9 @@ async def test_a_thread_post_whose_removal_is_recorded_is_not_read_or_stored():
     thread = _stored_thread()
     assert client.lookups == []  # 3002 is gone without an X read
     assert thread.earlier == [] and not thread.earlier_complete
-    # 3004 was returned by the search but not kept, so 3006 no longer joins
-    assert [p.id for p in thread.later] == []
+    # 3004 was returned by the search but is not stored; the side says so
+    assert [p.id for p in thread.later] == ["3006"] and not thread.later_complete
+    assert LATER_TEXT not in json.dumps(dataclasses.asdict(thread))
 
 
 @pytest.mark.asyncio
@@ -542,6 +549,38 @@ class SeeingAgent(FakeReplyAgent):
         return await super().draft_written(request, idempotency_key)
 
 
+def _history_text(history) -> str:
+    """The history as JSON with every payload's data decoded from base64."""
+    def decode(node):
+        if isinstance(node, dict):
+            out = {}
+            for key, value in node.items():
+                if key == "data" and isinstance(value, str):
+                    try:
+                        value = base64.b64decode(value, validate=True).decode("utf-8")
+                    except ValueError:
+                        pass
+                out[key] = decode(value)
+            return out
+        if isinstance(node, list):
+            return [decode(v) for v in node]
+        return node
+
+    return json.dumps(decode(json.loads(history.to_json())), ensure_ascii=False)
+
+
+def test_the_history_decoder_finds_text_in_a_payload():
+    """Control for _history_text: a payload holding a thread text is found."""
+    payload = base64.b64encode(json.dumps({"text": ROOT_TEXT}).encode()).decode()
+
+    class FakeHistory:
+        def to_json(self):
+            return json.dumps({"events": [{"input": {"payloads": [{"data": payload}]}}]})
+
+    assert ROOT_TEXT not in FakeHistory().to_json()
+    assert ROOT_TEXT in json.loads(_history_text(FakeHistory()))["events"][0]["input"]["payloads"][0]["data"]
+
+
 def _scheduled(history):
     return [
         e.activity_task_scheduled_event_attributes.activity_type.name
@@ -578,9 +617,11 @@ async def test_the_plan_and_drafts_get_the_thread_and_the_card_shows_it(make_rev
     assert [p["text"] for p in shown["later"]] == [LATER_TEXT, LAST_TEXT]
     assert shown["earlier"][0]["url"].endswith("/status/3001")
 
-    # issue #23: the thread's text never enters the history
-    text = history.to_json()
-    for thread_text in (ROOT_TEXT, SECOND_TEXT, LATER_TEXT, LAST_TEXT, MATCHED_TEXT):
+    # issue #23: the thread's text never enters the history, nor the
+    # author's handle (in the thread posts' URLs); payloads are decoded
+    text = _history_text(history)
+    assert "research_post" in text and "author_thread" in text  # control: decoded
+    for thread_text in (ROOT_TEXT, SECOND_TEXT, LATER_TEXT, LAST_TEXT, MATCHED_TEXT, WRITER.username):
         assert thread_text not in text
     await Replayer(workflows=[ReviewWorkflow]).replay_workflow(history)
 
@@ -637,6 +678,16 @@ def test_the_thread_block_lists_the_posts_in_order_between_markers():
     incomplete = author_thread_for_prompt(_thread_evidence(earlier_complete=False, later_complete=False), "")
     assert "earlier posts of the thread were not read" in incomplete
     assert "may not all be here" in incomplete
+
+
+def test_a_side_read_in_part_is_named_even_without_posts():
+    from backend.adapters.plain_reply_agent import author_thread_for_prompt
+
+    evidence = dataclasses.replace(
+        _thread_evidence(), author_thread=AuthorThread(status=THREAD_READ, earlier_complete=False)
+    )
+    block = author_thread_for_prompt(evidence, "")
+    assert "earlier posts of the thread were not read" in block and THREAD_START in block
 
 
 @pytest.mark.parametrize("thread", [
@@ -726,6 +777,62 @@ def test_a_removal_drops_every_thread_post_from_the_card():
     # A card without a thread keeps its shape
     assert "author_thread" not in redact_post_text_copies(evidence_to_dict(
         dataclasses.replace(_thread_evidence(), author_thread=None)))
+
+
+@pytest.mark.asyncio
+async def test_a_thread_posts_removal_drops_it_from_other_posts_threads(make_review_input):
+    """3002 is in 3003's thread; when 3002's own removal is recorded, its
+    copy goes from 3003's card and from every working document of 3003's
+    Review (the evidence and each draft attempt's copy)."""
+    from backend.activities.store_activities import DeletePostTextInput, _delete_post_text_sync
+    from backend.database import ReviewDocDB
+
+    review_input = make_review_input(post=_matched())
+    workflow_id = "review:test:3003_thread_removal"
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with Worker(env.client, task_queue="test", workflows=[ReviewWorkflow],
+                          activities=build_activities(ThreadXClient(), FakeReplyAgent(), FakeClaimChecker())):
+            handle = await env.client.start_workflow(ReviewWorkflow.run, review_input, id=workflow_id,
+                                                     task_queue="test")
+            await wait_for_card_ready(handle)
+
+    review_docs.store_posts([thread_posts()[1]])
+    _delete_post_text_sync(DeletePostTextInput(workflow_id="review:test:3002", idempotency_key="d", post_id="3002"))
+
+    card = next(c for c in get_all_cards() if c["workflow_id"] == workflow_id)
+    thread = card["evidence"]["author_thread"]
+    assert [p["id"] for p in thread["earlier"]] == ["3001"] and thread["earlier_complete"] is False
+    assert card["post"]["text"] == MATCHED_TEXT  # the target post itself stays
+    db = get_db()
+    try:
+        docs = [d.data for d in db.query(ReviewDocDB).filter(ReviewDocDB.workflow_id == workflow_id)]
+    finally:
+        db.close()
+    assert sum(1 for d in docs if isinstance(d, dict) and d.get("author_thread")) >= 2
+    assert SECOND_TEXT not in json.dumps(docs) and SECOND_TEXT not in json.dumps(card)
+
+
+@pytest.mark.asyncio
+async def test_a_removal_recorded_while_the_thread_is_read_is_not_stored():
+    """The removal check runs again in the transaction that stores the thread."""
+    from backend.activities.store_activities import DeletePostTextInput, _delete_post_text_sync
+
+    _store_matched_with_evidence()
+    review_docs.store_posts([thread_posts()[3]])  # 3004
+
+    class RemovingClient(ThreadXClient):
+        async def search_recent(self, query, since_id=None, max_results=10):
+            result = await super().search_recent(query, since_id=since_id, max_results=max_results)
+            _delete_post_text_sync(
+                DeletePostTextInput(workflow_id="review:test:3004", idempotency_key="d", post_id="3004")
+            )
+            return result
+
+    await _env().run(XActivities(RemovingClient()).fetch_author_thread,
+                     FetchAuthorThreadInput(post_id="3003", idempotency_key="k"))
+    thread = _stored_thread()
+    assert "3004" not in [p.id for p in thread.later] and not thread.later_complete
+    assert LATER_TEXT not in json.dumps(dataclasses.asdict(thread))
 
 
 class GoneAfterFlagClient(ThreadXClient):
