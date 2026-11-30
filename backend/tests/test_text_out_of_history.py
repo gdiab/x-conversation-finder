@@ -73,7 +73,7 @@ class MarkerXClient(FakeXClient):
         self.post = post or marker_post()
 
     async def search_recent(self, query, since_id=None, max_results=10):
-        if query.startswith("conversation_id:"):
+        if query == "in_reply_to_tweet_id:9999":
             # As on X: in the target's thread, replying to the founder's reply
             reply = replace(marker_post("20001"), text=f"Re: {MARKER} too", conversation_id="1001",
                             author=_author("zorblaxian_fan"), replied_to_id="9999")

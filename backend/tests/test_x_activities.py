@@ -86,9 +86,10 @@ async def test_search_recent_fake_adapter_allows_zero_poll():
 
 
 @pytest.mark.asyncio
-async def test_check_followup_uses_explicit_conversation_id_and_filters_thread():
-    """When conversation_id differs from reply_post_id, check_followup queries the thread (X's
-    maximum page, newer than the founder's reply) and keeps only the direct replies to that reply."""
+async def test_check_followup_searches_the_direct_replies_and_keeps_only_those():
+    """check_followup asks X for the direct replies to the founder's reply
+    (in_reply_to_tweet_id:, one page of 10 as on main) and keeps only posts
+    whose replied_to parent is that reply."""
     import dataclasses
     from temporalio.testing import ActivityEnvironment
     from backend.activities.x_activities import CheckFollowupInput, XActivities
@@ -114,9 +115,8 @@ async def test_check_followup_uses_explicit_conversation_id_and_filters_thread()
     class StubXClient(XClientPort):
         async def search_recent(self, query, since_id=None, max_results=10):
             calls.append((query, since_id, max_results))
-            # The thread: root, a reply to it, the founder's reply to the
-            # target 2000, a reply to the founder's reply (the follow-up), and
-            # newer posts elsewhere in the thread that are not follow-ups
+            # Defensive: should X return other posts of the thread, only the
+            # reply to the founder's reply 3000 is kept
             returned = [
                 _post("1000", "1000"),
                 _post("2500", "1000", replied_to_id="1000"),
@@ -137,40 +137,24 @@ async def test_check_followup_uses_explicit_conversation_id_and_filters_thread()
     x_activities = XActivities(StubXClient())
     replies = await env.run(
         x_activities.check_followup,
-        CheckFollowupInput(reply_post_id="3000", idempotency_key="k", conversation_id="1000"),
+        CheckFollowupInput(reply_post_id="3000", idempotency_key="k"),
     )
 
-    assert calls == [("conversation_id:1000", "3000", 100)]
+    assert calls == [("in_reply_to_tweet_id:3000", None, 10)]
     assert [p.id for p in replies] == ["4000"]
 
 
 @pytest.mark.asyncio
-async def test_check_followup_http_client_reads_conversation_id_from_stored_card(monkeypatch):
-    """On real HttpXClient with conversation_id=None, check_followup resolves the thread conversation_id from review_cards."""
+async def test_check_followup_http_client_query_and_parent_filter(monkeypatch):
+    """On HttpXClient: the direct-reply query with referenced_tweets requested,
+    and a post X returns whose replied_to parent is not the reply is dropped."""
     import dataclasses
     import httpx
     from temporalio.testing import ActivityEnvironment
     from backend.activities.x_activities import CheckFollowupInput, XActivities
     from backend.adapters.http_x_client import HttpXClient
-    from backend.database import ReviewCardDB, get_db
 
-    workflow_id = "review:test:http_followup_conv"
-    db = get_db()
-    try:
-        db.merge(
-            ReviewCardDB(
-                workflow_id=workflow_id,
-                post_data={"id": "2000", "conversation_id": "1000", "text": "Target reply"},
-                evidence_data={},
-                status="approved",
-                created_at="2026-11-29T00:00:00Z",
-                updated_at="2026-11-29T00:00:00Z",
-            )
-        )
-        db.commit()
-    finally:
-        db.close()
-
+    workflow_id = "review:test:http_followup"
     seen_params = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -229,9 +213,9 @@ async def test_check_followup_http_client_reads_conversation_id_from_stored_card
     finally:
         await http_client._client.aclose()
 
-    assert seen_params[0]["query"] == "conversation_id:1000"
-    assert seen_params[0]["since_id"] == "3000"
-    assert seen_params[0]["max_results"] == "100"
+    assert seen_params[0]["query"] == "in_reply_to_tweet_id:3000"
+    assert "since_id" not in seen_params[0]
+    assert seen_params[0]["max_results"] == "10"
     assert "referenced_tweets" in seen_params[0]["tweet.fields"].split(",")
     assert [p.id for p in replies] == ["4005"]
 

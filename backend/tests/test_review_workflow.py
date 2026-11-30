@@ -1082,19 +1082,30 @@ async def test_control_the_direct_reply_check_without_its_patch_breaks_those_rep
     ("https://x.com/test/status/3000", "3000"),
     ("https://X.COM/Test/STATUS/3000?s=20", "3000"),
     ("https://x.com/i/web/status/3000/photo/1", "3000"),
-    # As recorded before: the first lowercase /status/<id> match wins
-    ("https://x.com/test/status/3000?ref=/STATUS/9", "3000"),
+    # The id in the validated path, not one in the query
+    ("https://x.com/test/STATUS/3000?next=/status/456", "3000"),
+    ("https://x.com/test/status/3000?ref=/status/9", "3000"),
 ])
-def test_the_reply_id_parse_matches_the_validator_and_never_raises_on_a_valid_url(url, expected):
+def test_the_patched_reply_id_parse_reads_the_validated_path(url, expected):
     from backend.workflows.review import _X_POST_URL_RE, _reply_post_id_from_url
 
     assert _X_POST_URL_RE.match(url)
-    assert _reply_post_id_from_url(url) == expected
+    assert _reply_post_id_from_url(url, validated_path=True) == expected
 
 
-def test_the_reply_id_parse_fails_only_the_update():
+def test_the_unpatched_reply_id_parse_is_mains():
+    """Replays of histories recorded before the patch: main's first
+    case-sensitive /status/<id> match (main's validator required one)."""
+    from backend.workflows.review import _reply_post_id_from_url
+
+    assert _reply_post_id_from_url("https://x.com/STATUS/1/status/2", validated_path=False) == "2"
+    assert _reply_post_id_from_url("http://example.com/a/status/7?x", validated_path=False) == "7"
+
+
+@pytest.mark.parametrize("validated_path", [True, False])
+def test_the_reply_id_parse_fails_only_the_update(validated_path):
     from temporalio.exceptions import ApplicationError
     from backend.workflows.review import _reply_post_id_from_url
 
     with pytest.raises(ApplicationError):
-        _reply_post_id_from_url("https://x.com/test/posts/3000")
+        _reply_post_id_from_url("https://x.com/test/posts/3000", validated_path=validated_path)

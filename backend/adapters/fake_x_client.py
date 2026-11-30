@@ -95,7 +95,8 @@ class FakeXClient(XClientPort):
         """
         Fake search returning synthetic posts.
         
-        Supports conversation_id: query syntax for testing followup replies.
+        Supports conversation_id: and in_reply_to_tweet_id: query syntax for
+        testing followup replies.
         Every returned post is billable (the fake drops none).
         """
         self.call_count += 1
@@ -110,13 +111,17 @@ class FakeXClient(XClientPort):
             else:
                 terms.append(term)
 
-        # Handle conversation_id:X query syntax
+        # Handle conversation_id:X and in_reply_to_tweet_id:X query syntax
         if len(terms) == 1 and terms[0].startswith("conversation_id:"):
             conversation_id = terms[0].split(":", 1)[1].strip()
             matching = [
                 p for p in self.posts_database
                 if p.conversation_id == conversation_id
             ]
+        elif len(terms) == 1 and terms[0].startswith("in_reply_to_tweet_id:"):
+            # As on X: the direct replies to that post
+            parent_id = terms[0].split(":", 1)[1].strip()
+            matching = [p for p in self.posts_database if p.replied_to_id == parent_id]
         else:
             matching = [
                 p for p in self.posts_database

@@ -102,10 +102,6 @@ class LookupPostInput:
     author_account: str = ""
 
 
-# check_followup's page size for a thread search (X's recent search maximum)
-FOLLOWUP_THREAD_MAX_RESULTS = 100
-
-
 @dataclass
 class CheckFollowupInput:
     """Input for check_followup activity."""
@@ -115,10 +111,6 @@ class CheckFollowupInput:
     # Issue #23: write the replies to this workflow's card and return their
     # count, so their text and authors never enter the Review's history
     store_on_card: bool = False
-    # Real X API v2 threads share the root tweet's conversation_id rather than
-    # keying replies by reply_post_id. None keeps legacy/fake-client behavior
-    # (and on HttpXClient falls back to the stored card's conversation_id).
-    conversation_id: Optional[str] = None
 
 
 def _normalize_handle(handle: str) -> str:
@@ -132,30 +124,6 @@ def _is_by_account(post: Post, account: str) -> Optional[bool]:
     if not account or not author:
         return None
     return author == account
-
-
-def _lookup_card_conversation_id(workflow_id: str) -> Optional[str]:
-    """Read the target post's conversation_id from the Review's card or stored post."""
-    from backend.database import ReviewCardDB, StoredPostDB, get_db
-
-    db = get_db()
-    try:
-        card = db.get(ReviewCardDB, workflow_id)
-        if card is not None and isinstance(card.post_data, dict):
-            conv_id = card.post_data.get("conversation_id")
-            if isinstance(conv_id, str) and conv_id:
-                return conv_id
-            post_id = card.post_data.get("id")
-            if isinstance(post_id, str) and post_id:
-                stored = db.get(StoredPostDB, post_id)
-                if stored is not None and isinstance(stored.post_data, dict):
-                    conv_id = stored.post_data.get("conversation_id")
-                    if isinstance(conv_id, str) and conv_id:
-                        return conv_id
-                return post_id
-        return None
-    finally:
-        db.close()
 
 
 @dataclass
@@ -405,10 +373,12 @@ class XActivities:
         Check for replies to a posted reply.
         
         Per S-2: Reserves budget for X API reads.
-        Searches the thread of the founder's reply (conversation_id:<root>,
-        newer than the reply) and keeps only the direct replies to it: X
-        gives every post in a thread the root's conversation_id, so the
-        search also returns other people's replies elsewhere in the thread.
+        Searches in_reply_to_tweet_id:<reply_post_id>, the direct replies to
+        the founder's reply, and keeps only posts whose replied_to parent is
+        that reply. (main searched conversation_id:<reply_post_id>, which on
+        X finds nothing: a thread's posts carry the root's conversation_id,
+        and the founder's reply is never a root.) One page of 10, as on
+        main: more direct replies than that are not listed.
         Returns list of reply posts (or their count, with store_on_card).
         """
         activity.logger.info(
@@ -417,26 +387,8 @@ class XActivities:
         
         info = activity.info()
         settings = get_settings()
-
-        from backend.adapters.http_x_client import HttpXClient
-
-        conversation_id = input.conversation_id
-        if conversation_id is None and isinstance(self._x_client, HttpXClient):
-            conversation_id = await asyncio.to_thread(_lookup_card_conversation_id, info.workflow_id)
-
-        # Search for posts in the conversation thread
-        use_thread_conversation = bool(conversation_id and conversation_id != input.reply_post_id)
-        if use_thread_conversation:
-            query = f"conversation_id:{conversation_id}"
-            since_id = input.reply_post_id if input.reply_post_id.isdigit() else None
-            # The whole thread after the founder's reply comes back, not only
-            # the replies to it, so ask for X's maximum page: in a busy
-            # thread 10 results can be all other people's posts.
-            max_results = self._x_client.billable_max_results(FOLLOWUP_THREAD_MAX_RESULTS)
-        else:
-            query = f"conversation_id:{input.reply_post_id}"
-            since_id = None
-            max_results = self._x_client.billable_max_results(10)
+        max_results = self._x_client.billable_max_results(10)
+        query = f"in_reply_to_tweet_id:{input.reply_post_id}"
         
         # Reserve budget atomically (S-2: check_followup must reserve)
         try:
@@ -453,12 +405,8 @@ class XActivities:
             activity.logger.error(f"Budget exceeded: {e}")
             raise
         
-        search_kwargs = {"query": query, "max_results": max_results}
-        if since_id is not None:
-            search_kwargs["since_id"] = since_id
-
         try:
-            result = await self._x_client.search_recent(**search_kwargs)
+            result = await self._x_client.search_recent(query=query, max_results=max_results)
         except Exception as e:
             if x_billed_nothing(e):
                 await asyncio.to_thread(
@@ -473,9 +421,8 @@ class XActivities:
                 )
             raise
         
-        # Only the direct replies to the founder's reply are its follow-ups;
-        # the rest of the thread (other people's replies to other posts) is
-        # not stored on the card
+        # The operator already matches direct replies; the parent check keeps
+        # anything else off the card (other people's posts in the thread)
         posts = [p for p in result.posts if p.replied_to_id == input.reply_post_id]
         # R5-B1: Reconcile budget to actual usage (two-way, idempotent);
         # issue #17: to every post X returned, dropped ones included

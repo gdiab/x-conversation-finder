@@ -29,15 +29,16 @@ _X_POST_URL_RE = re.compile(
 _HTTPS_URL_RE = re.compile(r"^https://[^\s/]+(?:/[^\s]*)?\Z", re.IGNORECASE)
 
 
-def _reply_post_id_from_url(reply_url: str) -> str:
-    """The post id in a confirm_posted URL; never raises in the handler.
+def _reply_post_id_from_url(reply_url: str, validated_path: bool) -> str:
+    """The post id in a confirm_posted URL; raises ApplicationError, which
+    fails just the update, never a workflow task.
 
-    The first /status/<id> match, as recorded before (case-sensitive, so a URL
-    accepted then yields the same id on replay). The validator now accepts
-    any letter case (/STATUS/), so a URL without a lowercase match falls back
-    to a case-insensitive one. A URL with neither fails just the update.
+    validated_path (the direct-reply patch): the id in the path the
+    validator matched, so /STATUS/123?next=/status/456 is post 123. Without
+    the patch: the first /status/<id> match, as recorded before (the
+    validator then required one, so replays get the same id).
     """
-    match = re.search(r'/status/(\d+)', reply_url) or re.search(r'/status/(\d+)', reply_url, re.IGNORECASE)
+    match = _X_POST_URL_RE.match(reply_url) if validated_path else re.search(r'/status/(\d+)', reply_url)
     if match is None:
         raise ApplicationError(f"Invalid X post URL: {reply_url}", non_retryable=True)
     return match.group(1)
@@ -1620,11 +1621,12 @@ class ReviewWorkflow:
     
     async def _run_confirm_posted(self, reply_url: str, client_request_id: str) -> str:
         """Body of the confirm_posted update."""
-        reply_post_id = _reply_post_id_from_url(reply_url)
-        # Histories recorded before the patch check the reply's
-        # conversation_id below; the marker (recorded before the lookup is
-        # scheduled) selects the direct-reply check
+        # Histories recorded before the patch parse the URL and check the
+        # reply's conversation_id as main did; the marker (recorded before the
+        # lookup is scheduled) selects the validated parse and the direct-reply
+        # check
         direct_reply_check = workflow.patched(CONFIRM_DIRECT_REPLY_PATCH_ID)
+        reply_post_id = _reply_post_id_from_url(reply_url, validated_path=direct_reply_check)
         
         # Lookup the reply post to verify it exists
         reply_post = await workflow.execute_activity(
