@@ -45,9 +45,38 @@ function App() {
   };
 
   useEffect(() => {
-    loadReviews();
-    const interval = setInterval(loadReviews, 30000);
-    return () => clearInterval(interval);
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const startPolling = () => {
+      if (interval !== null) return;
+      interval = setInterval(loadReviews, 30000);
+    };
+
+    const stopPolling = () => {
+      if (interval === null) return;
+      clearInterval(interval);
+      interval = null;
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        stopPolling();
+      } else {
+        loadReviews();
+        startPolling();
+      }
+    };
+
+    if (document.visibilityState !== 'hidden') {
+      loadReviews();
+      startPolling();
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, []);
 
   return (

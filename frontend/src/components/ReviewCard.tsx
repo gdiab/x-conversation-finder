@@ -49,6 +49,19 @@ export function xLength(text: string, productUrl?: string | null): number {
   return text.trim().length;
 }
 
+/** Return the URL only when it parses as an https: URL; otherwise null. */
+export function safeHttpsUrl(url?: string | null): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 /** A "try again" notice for a not_ready/busy response, or null if the error is a real failure. */
 function retryNotice(err: unknown): string | null {
   if (!(err instanceof ReviewApiError) || !err.retryLater) return null;
@@ -108,7 +121,7 @@ export function ReviewCard({ card, onUpdate }: ReviewCardProps) {
   // issue #35: a removal also removes the author and the post URL. A card
   // that still has them (a stale response) does not show them once removed.
   const author = textRemoved ? undefined : card.post.author;
-  const postUrl = textRemoved ? undefined : card.post.url;
+  const postUrl = textRemoved ? null : safeHttpsUrl(card.post.url);
   useEffect(() => {
     if (textRemoved) {
       setIsEditing(false);
@@ -666,15 +679,20 @@ export function ReviewCard({ card, onUpdate }: ReviewCardProps) {
           {card.status === 'followup_due' && card.followup_replies && card.followup_replies.length > 0 && (
             <section className="rq-sec rq-sec--rule">
               <h4 className="rq-sec__title">Follow-up Replies ({card.followup_replies.length})</h4>
-              {card.followup_replies.map((reply: any, idx: number) => (
-                <div key={idx} className="ev-item">
-                  <div className="rq-post__author">@{reply.author}</div>
-                  <div className="ev-item__text">{reply.text}</div>
-                  <a href={reply.url} target="_blank" rel="noopener noreferrer" className="app-link">
-                    View reply →
-                  </a>
-                </div>
-              ))}
+              {card.followup_replies.map((reply: any, idx: number) => {
+                const replyHref = safeHttpsUrl(reply.url);
+                return (
+                  <div key={idx} className="ev-item">
+                    <div className="rq-post__author">@{reply.author}</div>
+                    <div className="ev-item__text">{reply.text}</div>
+                    {replyHref && (
+                      <a href={replyHref} target="_blank" rel="noopener noreferrer" className="app-link">
+                        View reply →
+                      </a>
+                    )}
+                  </div>
+                );
+              })}
             </section>
           )}
         </div>

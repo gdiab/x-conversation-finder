@@ -82,9 +82,14 @@ def default_draft_mode(monkeypatch):
     (issue #12), whatever the developer's .env says: an environment variable
     wins over the .env file. Tests of written mode pass draft_mode="written"
     to ReplyActivities."""
+    from backend import api
+
     monkeypatch.setenv("DRAFT_MODE", "assembled")
+    monkeypatch.setenv("API_AUTH_TOKEN", "")
+    api.reset_suggest_rate_limiter()
     get_settings.cache_clear()
     yield
+    api.reset_suggest_rate_limiter()
     get_settings.cache_clear()
 
 

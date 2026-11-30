@@ -326,7 +326,7 @@ export async function approveReview(
   // or its gate result differs, so an approve never applies to an unseen draft
   shown: { text: string; gateState: string | null },
 ): Promise<void> {
-  const response = await fetch(`${API_BASE}/reviews/${workflowId}/approve`, {
+  const response = await fetch(`${API_BASE}/reviews/${encodeURIComponent(workflowId)}/approve`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -419,7 +419,7 @@ async function reviewError(response: Response, action: string): Promise<ReviewAp
 }
 
 export async function skipReview(workflowId: string, reason: string, clientRequestId: string): Promise<void> {
-  const response = await fetch(`${API_BASE}/reviews/${workflowId}/skip`, {
+  const response = await fetch(`${API_BASE}/reviews/${encodeURIComponent(workflowId)}/skip`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -434,7 +434,7 @@ export async function skipReview(workflowId: string, reason: string, clientReque
 }
 
 export async function editReview(workflowId: string, newText: string, clientRequestId: string): Promise<string> {
-  const response = await fetch(`${API_BASE}/reviews/${workflowId}/edit`, {
+  const response = await fetch(`${API_BASE}/reviews/${encodeURIComponent(workflowId)}/edit`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -452,7 +452,7 @@ export async function editReview(workflowId: string, newText: string, clientRequ
 }
 
 export async function nudgeReview(workflowId: string, instruction: string, clientRequestId: string): Promise<string> {
-  const response = await fetch(`${API_BASE}/reviews/${workflowId}/nudge`, {
+  const response = await fetch(`${API_BASE}/reviews/${encodeURIComponent(workflowId)}/nudge`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -470,7 +470,7 @@ export async function nudgeReview(workflowId: string, instruction: string, clien
 }
 
 export async function confirmPostedReview(workflowId: string, replyUrl: string, clientRequestId: string): Promise<void> {
-  const response = await fetch(`${API_BASE}/reviews/${workflowId}/confirm_posted`, {
+  const response = await fetch(`${API_BASE}/reviews/${encodeURIComponent(workflowId)}/confirm_posted`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({

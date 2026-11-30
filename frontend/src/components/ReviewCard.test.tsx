@@ -1,7 +1,7 @@
 import { act, fireEvent, render as rtlRender, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ReviewCard, xLength } from './ReviewCard';
+import { ReviewCard, safeHttpsUrl, xLength } from './ReviewCard';
 import { approveReview, editReview, nudgeReview, ReviewApiError, skipReview } from '../api/client';
 import {
   makeCard,
@@ -925,5 +925,42 @@ describe('ReviewCard: collapsed card and detail view (issue #50)', () => {
     expect(box).toHaveValue(`${card.evidence.draft!.text} saved part`);
 
     await act(async () => resolve('ok'));
+  });
+});
+
+describe('safeHttpsUrl and external link sanitization', () => {
+  it('accepts https URLs and rejects javascript:, http:, data:, relative, and empty URLs', () => {
+    expect(safeHttpsUrl('https://x.com/alice/status/123')).toBe('https://x.com/alice/status/123');
+    expect(safeHttpsUrl('  https://x.com/alice/status/123  ')).toBe('https://x.com/alice/status/123');
+    expect(safeHttpsUrl('http://x.com/alice/status/123')).toBeNull();
+    expect(safeHttpsUrl('javascript:alert(1)')).toBeNull();
+    expect(safeHttpsUrl('data:text/html,<script>alert(1)</script>')).toBeNull();
+    expect(safeHttpsUrl('//evil.example/path')).toBeNull();
+    expect(safeHttpsUrl('/relative/path')).toBeNull();
+    expect(safeHttpsUrl('')).toBeNull();
+    expect(safeHttpsUrl(null)).toBeNull();
+    expect(safeHttpsUrl(undefined)).toBeNull();
+  });
+
+  it('omits View on X and View reply links when URLs are not https', () => {
+    const base = makeCard();
+    const card = makeCard({
+      status: 'followup_due',
+      post: { ...base.post, url: 'javascript:alert(1)' },
+      followup_replies: [
+        { id: 'r1', author: 'safeuser', text: 'Safe reply', url: 'https://x.com/safeuser/status/1' },
+        { id: 'r2', author: 'baduser', text: 'Unsafe reply', url: 'javascript:alert(2)' },
+        { id: 'r3', author: 'httpuser', text: 'HTTP reply', url: 'http://x.com/httpuser/status/3' },
+      ],
+    });
+
+    render(<ReviewCard card={card} onUpdate={vi.fn()} />);
+
+    expect(screen.queryByRole('link', { name: /View on X/ })).not.toBeInTheDocument();
+    const replyLinks = screen.getAllByRole('link', { name: /View reply/ });
+    expect(replyLinks).toHaveLength(1);
+    expect(replyLinks[0]).toHaveAttribute('href', 'https://x.com/safeuser/status/1');
+    expect(detail().getByText('Unsafe reply')).toBeInTheDocument();
+    expect(detail().getByText('HTTP reply')).toBeInTheDocument();
   });
 });

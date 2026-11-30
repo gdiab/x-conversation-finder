@@ -8,13 +8,22 @@ Provides endpoints for:
 """
 
 import asyncio
+from collections import deque
+import hashlib
+import hmac
+import inspect
+import ipaddress
+import json
 import logging
+import math
 import sys
+import time
+import unicodedata
 from typing import List, Optional
 from datetime import datetime
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.encoders import jsonable_encoder
@@ -63,6 +72,7 @@ from backend.adapters.http_page_fetcher import HttpPageFetcher
 from backend.adapters.plain_brief_suggester import PlainBriefSuggester
 from backend.brief_suggestions import (
     BRIEF_TOO_LONG,
+    MAX_BRIEF_BYTES,
     MODEL_ANSWER_UNUSABLE,
     BriefSuggestionError,
     cost_estimate as brief_suggestion_cost_estimate,
@@ -86,6 +96,79 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 temporal_client: Optional[Client] = None
+_plain_brief_suggester: Optional[PlainBriefSuggester] = None
+
+
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip().lower().strip("[]")
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(c) < 32 or ord(c) == 127 or unicodedata.category(c) == "Cc" for c in value)
+
+
+class SlidingWindowRateLimiter:
+    """In-memory sliding-window rate limiter."""
+
+    def __init__(self, window_seconds: float = 60.0, clock=time.monotonic):
+        self._window_seconds = window_seconds
+        self._clock = clock
+        self._timestamps: deque[float] = deque()
+
+    def allow(self, limit: int) -> tuple[bool, int]:
+        """Record an attempt if under `limit` within the sliding window.
+
+        Returns (allowed, retry_after_seconds). A non-positive `limit` disables
+        rate limiting.
+        """
+        if limit <= 0:
+            return True, 0
+        now = self._clock()
+        cutoff = now - self._window_seconds
+        while self._timestamps and self._timestamps[0] <= cutoff:
+            self._timestamps.popleft()
+        if len(self._timestamps) >= limit:
+            retry_after = max(1, math.ceil(self._window_seconds - (now - self._timestamps[0])))
+            return False, retry_after
+        self._timestamps.append(now)
+        return True, 0
+
+    def reset(self) -> None:
+        self._timestamps.clear()
+
+
+_suggest_rate_limiter = SlidingWindowRateLimiter(window_seconds=60.0)
+
+
+def reset_suggest_rate_limiter() -> None:
+    """Clear the in-memory brief suggestion rate limiter (for tests)."""
+    _suggest_rate_limiter.reset()
+
+
+def _get_plain_brief_suggester() -> PlainBriefSuggester:
+    global _plain_brief_suggester
+    if _plain_brief_suggester is None:
+        _plain_brief_suggester = PlainBriefSuggester()
+    return _plain_brief_suggester
+
+
+async def close_brief_suggester() -> None:
+    """Close and clear the cached PlainBriefSuggester OpenAI client."""
+    global _plain_brief_suggester
+    suggester = _plain_brief_suggester
+    _plain_brief_suggester = None
+    if suggester is not None:
+        close = getattr(suggester.client, "close", None)
+        if callable(close):
+            result = close()
+            if inspect.isawaitable(result):
+                await result
 
 
 # issue #35: how often a WAL checkpoint the startup backfill could not
@@ -117,11 +200,19 @@ async def lifespan(app: FastAPI):
     """Lifespan context manager for startup/shutdown."""
     global temporal_client
     settings = get_settings()
-    
+
+    if not _is_loopback_host(settings.api_host) and not settings.api_auth_token:
+        logger.warning(
+            "API is bound to non-loopback host %r without API_AUTH_TOKEN configured; "
+            "set API_AUTH_TOKEN to protect /api/* endpoints.",
+            settings.api_host,
+        )
+
     # Startup: Initialize database
-    checkpoint_task = asyncio.create_task(retry_wal_checkpoint()) if init_db() else None
+    needs_checkpoint = await asyncio.to_thread(init_db)
+    checkpoint_task = asyncio.create_task(retry_wal_checkpoint()) if needs_checkpoint else None
     logger.info("Database initialized")
-    
+
     # Startup: Connect to Temporal
     logger.info(f"Connecting to Temporal at {settings.temporal_host}")
     temporal_client = await Client.connect(
@@ -129,13 +220,15 @@ async def lifespan(app: FastAPI):
         namespace=settings.temporal_namespace,
     )
     logger.info("Connected to Temporal")
-    
-    yield
-    
-    # Shutdown
-    if checkpoint_task is not None:
-        checkpoint_task.cancel()
-    logger.info("Shutting down")
+
+    try:
+        yield
+    finally:
+        # Shutdown
+        if checkpoint_task is not None:
+            checkpoint_task.cancel()
+        await close_brief_suggester()
+        logger.info("Shutting down")
 
 
 app = FastAPI(
@@ -144,13 +237,37 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS middleware (dev only - restrict in production)
+
+@app.middleware("http")
+async def api_auth_middleware(request: Request, call_next):
+    """Require Bearer authentication on /api/* when API_AUTH_TOKEN is configured."""
+    if request.method != "OPTIONS" and (request.url.path == "/api" or request.url.path.startswith("/api/")):
+        token = get_settings().api_auth_token
+        if token:
+            auth_header = request.headers.get("authorization", "")
+            scheme, _, credentials = auth_header.partition(" ")
+            if (
+                scheme.lower() != "bearer"
+                or not credentials
+                or not hmac.compare_digest(credentials.encode("utf-8"), token.encode("utf-8"))
+            ):
+                return error_response(401, "unauthorized", "Unauthorized")
+    return await call_next(request)
+
+
+# CORS middleware (added after auth middleware so it runs outermost: handles
+# OPTIONS preflight and attaches CORS headers even on 401 responses)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],  # Vite dev server
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
     allow_credentials=True,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 
@@ -259,7 +376,7 @@ def review_error_response(exc: Exception, action: str, workflow_id: Optional[str
         return error_response(404, "not_found", f"Review not found or no longer running: {exc.message}")
     reason = exc.cause if isinstance(exc, WorkflowUpdateFailedError) else exc
     logger.error(f"{action} failed: {reason}", exc_info=exc)
-    return error_response(500, "server_error", f"{action} failed: {reason}")
+    return error_response(500, "server_error", f"{action} failed due to an internal error")
 
 
 def stored_failing_sentences(workflow_id: str, results_ref: Optional[dict] = None) -> List[str]:
@@ -309,7 +426,9 @@ async def send_founder_text(handle, workflow_id: str, update: str, kind: str, te
         return await handle.execute_update(update, args=[text, client_request_id]), False
     text_ref = None
     if text and text.strip():
-        slot = review_docs.store_founder_text(workflow_id, state["post_id"], kind, client_request_id, text)
+        slot = await asyncio.to_thread(
+            review_docs.store_founder_text, workflow_id, state["post_id"], kind, client_request_id, text
+        )
         text_ref = {"slot": slot, "sha256": review_docs.text_digest(text)}
     return await handle.execute_update(update, args=["", client_request_id, text_ref]), True
 
@@ -322,6 +441,42 @@ def stored_draft_text(workflow_id: str) -> Optional[str]:
     return draft.get("text")
 
 
+def validate_review_workflow_id(workflow_id: str) -> Optional[JSONResponse]:
+    """Validate a review workflow_id path parameter."""
+    if (
+        not workflow_id
+        or not workflow_id.strip()
+        or workflow_id.lower().startswith("watch:")
+        or ".." in workflow_id
+        or any(c in "/?#" for c in workflow_id)
+        or _has_control_chars(workflow_id)
+    ):
+        return error_response(400, "invalid_request", "Invalid workflow_id")
+    return None
+
+
+def _etag_for_reviews(payload: dict) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return f'"{hashlib.sha256(encoded).hexdigest()[:32]}"'
+
+
+def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
+    if not isinstance(if_none_match, str) or not if_none_match.strip():
+        return False
+    for part in if_none_match.split(","):
+        candidate = part.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:].strip()
+        if candidate == etag:
+            return True
+    return False
+
+
+MAX_ACCOUNT_CHARS = 64
+MAX_TOPIC_CHARS = 100
+MAX_QUERY_CHARS = 512
 MAX_PRODUCT_NAME_CHARS = 80
 MAX_PRODUCT_ALIASES = 10
 MAX_KEY_FEATURES = 20
@@ -345,6 +500,50 @@ class StartWatchRequest(BaseModel):
     # issue #41 (George's decision, 2026-11-26): the form's required "Product
     # URL" (https). Code appends it to drafts that name the product.
     product_url: str
+
+    @field_validator("account")
+    @classmethod
+    def account_is_valid(cls, value: str) -> str:
+        account = value.strip()
+        if not account:
+            raise ValueError("Account is required")
+        if len(account) > MAX_ACCOUNT_CHARS:
+            raise ValueError(f"Account must be at most {MAX_ACCOUNT_CHARS} characters")
+        if any(c.isspace() or c in ":/?#" for c in account) or _has_control_chars(account):
+            raise ValueError("Account cannot contain whitespace, control characters, or ':', '/', '?', '#'")
+        return account
+
+    @field_validator("topic")
+    @classmethod
+    def topic_is_valid(cls, value: str) -> str:
+        topic = value.strip()
+        if not topic:
+            raise ValueError("Topic is required")
+        if len(topic) > MAX_TOPIC_CHARS:
+            raise ValueError(f"Topic must be at most {MAX_TOPIC_CHARS} characters")
+        if any(c in ":/?#" for c in topic) or _has_control_chars(topic):
+            raise ValueError("Topic cannot contain control characters or ':', '/', '?', '#'")
+        return topic
+
+    @field_validator("query")
+    @classmethod
+    def query_is_valid(cls, value: str) -> str:
+        query = value.strip()
+        if not query:
+            raise ValueError("Query is required")
+        if len(query) > MAX_QUERY_CHARS:
+            raise ValueError(f"Query must be at most {MAX_QUERY_CHARS} characters")
+        return query
+
+    @field_validator("product_brief")
+    @classmethod
+    def product_brief_is_valid(cls, value: str) -> str:
+        brief = value.strip()
+        if not brief:
+            raise ValueError("Product brief is required")
+        if len(brief.encode("utf-8")) > MAX_BRIEF_BYTES:
+            raise ValueError(f"Product brief must be at most {MAX_BRIEF_BYTES} bytes")
+        return brief
 
     @field_validator("product_url")
     @classmethod
@@ -514,19 +713,37 @@ async def start_watch(request: StartWatchRequest):
                     "first to change them."
                 ),
             )
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Start watch failed for %s: %s", workflow_id, e, exc_info=e)
+        return error_response(500, "server_error", "Failed to start watch due to an internal error")
 
 
 @app.get("/api/reviews")
-async def list_reviews():
-    """List all review cards."""
-    cards = get_all_cards()
-    
+async def list_reviews(
+    status: Optional[str] = None,
+    if_none_match: Optional[str] = Header(default=None),
+    response: Response = None,
+):
+    """List review cards, optionally filtered by status, with ETag support."""
+    cards = await asyncio.to_thread(get_all_cards)
+    if isinstance(status, str) and status.strip():
+        wanted = status.strip().lower()
+        if wanted == "active":
+            cards = [c for c in cards if c.get("status") != "skipped"]
+        else:
+            cards = [c for c in cards if c.get("status") == wanted]
+
     # get_all_cards() returns dicts directly (NN1: no double JSON encoding)
-    return {
+    payload = {
         "cards": cards,
         "count": len(cards),
     }
+    etag = _etag_for_reviews(payload)
+    if _etag_matches(if_none_match, etag):
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    if response is not None:
+        response.headers["ETag"] = etag
+        response.headers["Cache-Control"] = "no-cache"
+    return payload
 
 
 @app.post("/api/reviews/{workflow_id}/approve")
@@ -541,6 +758,9 @@ async def approve_review(workflow_id: str, request: ApproveRequest):
     re-fetch and the review is skipped (issue #9); 409 "not_ready" means the
     card is not stored yet (issue #20). See REJECTION_CODES.
     """
+    invalid = validate_review_workflow_id(workflow_id)
+    if invalid is not None:
+        return invalid
     if not temporal_client:
         return temporal_not_connected()
     
@@ -563,12 +783,15 @@ async def approve_review(workflow_id: str, request: ApproveRequest):
         return {"message": result}
 
     except Exception as e:
-        return review_error_response(e, "Approve", workflow_id)
+        return await asyncio.to_thread(review_error_response, e, "Approve", workflow_id)
 
 
 @app.post("/api/reviews/{workflow_id}/skip")
 async def skip_review(workflow_id: str, request: SkipRequest):
     """Send skip signal to a review workflow."""
+    invalid = validate_review_workflow_id(workflow_id)
+    if invalid is not None:
+        return invalid
     if not temporal_client:
         return temporal_not_connected()
     
@@ -582,12 +805,15 @@ async def skip_review(workflow_id: str, request: SkipRequest):
         return {"message": "Skipped"}
     
     except Exception as e:
-        return review_error_response(e, "Skip")
+        return await asyncio.to_thread(review_error_response, e, "Skip")
 
 
 @app.post("/api/reviews/{workflow_id}/edit")
 async def edit_review(workflow_id: str, request: EditRequest):
     """Send edit update to a review workflow (errors: see REJECTION_CODES)."""
+    invalid = validate_review_workflow_id(workflow_id)
+    if invalid is not None:
+        return invalid
     if not temporal_client:
         return temporal_not_connected()
     
@@ -597,24 +823,27 @@ async def edit_review(workflow_id: str, request: EditRequest):
             handle, workflow_id, "edit", "edit", request.new_text, request.client_request_id
         )
         if text_free:
-            result = stored_draft_text(workflow_id)
+            result = await asyncio.to_thread(stored_draft_text, workflow_id)
         
         # As for a nudge below: if the post's removal was recorded while the
         # edit was checked, the stored card is redacted and the text is not
         # echoed back either
-        if card_post_text_removed(workflow_id):
+        if await asyncio.to_thread(card_post_text_removed, workflow_id):
             result = POST_TEXT_REMOVED
         
         return {"message": "Edited", "new_text": result}
     
     except Exception as e:
-        return review_error_response(e, "Edit", workflow_id)
+        return await asyncio.to_thread(review_error_response, e, "Edit", workflow_id)
 
 
 @app.post("/api/reviews/{workflow_id}/nudge")
 async def nudge_review(workflow_id: str, request: NudgeRequest):
     """Send nudge update to a review workflow (errors: see REJECTION_CODES;
     a redraft the gate refuses is 422 "rejected" with its reasons)."""
+    invalid = validate_review_workflow_id(workflow_id)
+    if invalid is not None:
+        return invalid
     if not temporal_client:
         return temporal_not_connected()
     
@@ -624,19 +853,19 @@ async def nudge_review(workflow_id: str, request: NudgeRequest):
             handle, workflow_id, "nudge", "nudge", request.instruction, request.client_request_id
         )
         if text_free:
-            result = stored_draft_text(workflow_id)
+            result = await asyncio.to_thread(stored_draft_text, workflow_id)
         
         # issue #9 / #12: another Review of the post can record its removal
         # while this redraft runs. The card write is stored redacted; the
         # redraft returned here is model text that can quote the post, so it
         # is withheld too (as GET /api/reviews/{id} applies a stored removal).
-        if card_post_text_removed(workflow_id):
+        if await asyncio.to_thread(card_post_text_removed, workflow_id):
             result = POST_TEXT_REMOVED
         
         return {"message": "Nudged", "new_draft": result}
     
     except Exception as e:
-        return review_error_response(e, "Nudge", workflow_id)
+        return await asyncio.to_thread(review_error_response, e, "Nudge", workflow_id)
 
 
 @app.get("/api/reviews/{workflow_id}")
@@ -648,6 +877,9 @@ async def get_review(workflow_id: str):
     "status" names the stage, "evidence": null), not a 404. 404 only when
     there is no such workflow.
     """
+    invalid = validate_review_workflow_id(workflow_id)
+    if invalid is not None:
+        return invalid
     if not temporal_client:
         return temporal_not_connected()
     
@@ -655,20 +887,23 @@ async def get_review(workflow_id: str):
         handle = temporal_client.get_workflow_handle(workflow_id)
         result = await handle.query("get_card")
     except Exception as e:
-        return review_error_response(e, "Get review")
+        return await asyncio.to_thread(review_error_response, e, "Get review")
     if result.get("text_free"):
         # issue #23: the content is on the stored card
-        result = text_free_card(workflow_id, result)
+        result = await asyncio.to_thread(text_free_card, workflow_id, result)
 
     # issue #9: a removal recorded outside this workflow (eval re-fetch,
     # another account's Review of the post) applies to the query too
-    return apply_stored_removal(workflow_id, result)
+    return await asyncio.to_thread(apply_stored_removal, workflow_id, result)
 
 
 @app.post("/api/reviews/{workflow_id}/confirm_posted")
 async def confirm_posted_review(workflow_id: str, request: ConfirmPostedRequest):
     """Send confirm_posted update to a review workflow (errors: see
     REJECTION_CODES; a URL that is not a reply to the post is 422 "rejected")."""
+    invalid = validate_review_workflow_id(workflow_id)
+    if invalid is not None:
+        return invalid
     if not temporal_client:
         return temporal_not_connected()
     
@@ -682,13 +917,13 @@ async def confirm_posted_review(workflow_id: str, request: ConfirmPostedRequest)
         return {"message": "Confirmed", "result": result}
     
     except Exception as e:
-        return review_error_response(e, "Confirm posted", workflow_id)
+        return await asyncio.to_thread(review_error_response, e, "Confirm posted", workflow_id)
 
 
 @app.get("/api/budget")
 async def get_budget():
     """Get today's budget usage for the spend meter."""
-    return get_today_budget()
+    return await asyncio.to_thread(get_today_budget)
 
 
 # --- Skipped accounts (issue #48) ---
@@ -765,7 +1000,7 @@ def brief_suggestion_adapters() -> tuple:
     settings = get_settings()
     fetcher = HttpPageFetcher(max_text_bytes=settings.suggest_max_page_bytes)
     if settings.reply_agent_adapter == "plain":
-        return fetcher, PlainBriefSuggester()
+        return fetcher, _get_plain_brief_suggester()
     return fetcher, FakeBriefSuggester()
 
 
@@ -778,6 +1013,16 @@ async def get_brief_suggestion_cost():
 @app.post("/api/brief/suggestions")
 async def post_brief_suggestions(request: BriefSuggestionsRequest):
     """Read the product page and return checked suggestions; store nothing."""
+    settings = get_settings()
+    allowed, retry_after = _suggest_rate_limiter.allow(settings.suggest_rate_limit_per_min)
+    if not allowed:
+        response = error_response(
+            429,
+            "rate_limited",
+            f"Too many brief suggestion requests. Try again in {retry_after} seconds.",
+        )
+        response.headers["Retry-After"] = str(retry_after)
+        return response
     try:
         fetcher, suggester = brief_suggestion_adapters()
         return await suggest_brief_additions(
@@ -810,5 +1055,5 @@ if __name__ == "__main__":
         "backend.api:app",
         host=settings.api_host,
         port=settings.api_port,
-        reload=True,
+        reload=settings.api_reload,
     )
