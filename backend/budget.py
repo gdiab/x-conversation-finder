@@ -30,14 +30,34 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 import uuid
 import httpx
 from sqlalchemy import text
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
-from typing import Iterator, List, Optional, Sequence, Tuple
+from typing import Iterator, List, Optional, Sequence, Tuple, Union
 from backend.database import get_db, BudgetLedgerDB, GlobalSettingsDB, BudgetReconciliationDB, BudgetReservationDB
 from backend.config import get_settings
+
+
+# Decimal quantization for USD budget arithmetic (1e-10 USD = 0.0001 micro-dollar):
+# eliminates IEEE-754 float drift across reserve/reconcile cycles while staying
+# within 15 significant digits for exact SQLite Float round-tripping.
+_USD_QUANT = Decimal("0.0000000001")
+_ZERO = Decimal("0")
+
+
+def _to_decimal(value: Union[Decimal, int, float]) -> Decimal:
+    """Convert numeric input to Decimal via str() to avoid binary float artifacts."""
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
+
+
+def _quantize_usd(value: Decimal) -> Decimal:
+    """Quantize a USD Decimal amount to _USD_QUANT."""
+    return value.quantize(_USD_QUANT, rounding=ROUND_HALF_UP)
 
 
 class BudgetExceeded(ApplicationError):
@@ -165,7 +185,8 @@ def reserve_x_budget(
     if cost_per_read is None:
         cost_per_read = settings.x_post_read_cost
     
-    cost = reads_needed * cost_per_read
+    cost_dec = _quantize_usd(Decimal(reads_needed) * _to_decimal(cost_per_read))
+    cost = float(cost_dec)
     keyed = bool(workflow_id and workflow_run_id and activity_id)
     if keyed:
         reservation_key = _reservation_key(
@@ -192,12 +213,13 @@ def reserve_x_budget(
         ledger = db.query(BudgetLedgerDB).filter(BudgetLedgerDB.date == today).first()
         
         current_reads = ledger.x_reads if ledger else 0
-        current_cost = ledger.x_cost_usd if ledger else 0.0
+        current_cost_dec = _to_decimal(ledger.x_cost_usd) if ledger else _ZERO
         
         projected_reads = current_reads + reads_needed
-        projected_cost = current_cost + cost
+        projected_cost_dec = _quantize_usd(current_cost_dec + cost_dec)
+        projected_cost = float(projected_cost_dec)
         
-        if projected_cost > settings.daily_spend_limit_usd:
+        if projected_cost_dec > _to_decimal(settings.daily_spend_limit_usd):
             raise BudgetExceeded(
                 f"Would exceed daily spend limit: "
                 f"${projected_cost:.2f} > ${settings.daily_spend_limit_usd:.2f}"
@@ -295,10 +317,11 @@ def reserve_inference_budget(
     settings = get_settings()
     today = get_today_utc()
     
-    cost = (
-        input_tokens * settings.inference_input_token_cost_usd +
-        output_tokens * settings.inference_output_token_cost_usd
+    cost_dec = _quantize_usd(
+        Decimal(input_tokens) * _to_decimal(settings.inference_input_token_cost_usd)
+        + Decimal(output_tokens) * _to_decimal(settings.inference_output_token_cost_usd)
     )
+    cost = float(cost_dec)
     total_tokens = input_tokens + output_tokens
     keyed = bool(workflow_id and workflow_run_id and activity_id)
     if keyed:
@@ -326,12 +349,13 @@ def reserve_inference_budget(
         
         ledger = db.query(BudgetLedgerDB).filter(BudgetLedgerDB.date == today).first()
         
-        current_cost = ledger.inference_cost_usd if ledger else 0.0
+        current_cost_dec = _to_decimal(ledger.inference_cost_usd) if ledger else _ZERO
         current_calls = ledger.inference_calls if ledger else 0
         
-        projected_cost = current_cost + cost
+        projected_cost_dec = _quantize_usd(current_cost_dec + cost_dec)
+        projected_cost = float(projected_cost_dec)
         
-        if projected_cost > settings.daily_inference_limit_usd:
+        if projected_cost_dec > _to_decimal(settings.daily_inference_limit_usd):
             raise BudgetExceeded(
                 f"Would exceed daily inference limit: "
                 f"${projected_cost:.4f} > ${settings.daily_inference_limit_usd:.2f}"
@@ -409,7 +433,9 @@ def reconcile_x_reads(
         cost_per_read = settings.x_post_read_cost
     
     attempt = _resolve_attempt(attempt)
-    actual_cost = actual_reads * cost_per_read
+    cost_per_read_dec = _to_decimal(cost_per_read)
+    actual_cost_dec = _quantize_usd(Decimal(actual_reads) * cost_per_read_dec)
+    actual_cost = float(actual_cost_dec)
     # One identity for the reservation and its reconciliation (incl. UTC date)
     reconciliation_key = _reservation_key(
         workflow_id, workflow_run_id, activity_id, attempt, reservation_date, "x_reads"
@@ -425,7 +451,8 @@ def reconcile_x_reads(
         ).first()
         
         if existing:
-            # Already reconciled, return the actual cost
+            # Already reconciled, release write transaction and return the actual cost
+            db.rollback()
             return actual_cost
         
         # Get ledger for reservation date (not today)
@@ -445,13 +472,13 @@ def reconcile_x_reads(
             )
             db.add(ledger)
         
-        # Calculate delta
+        # Calculate delta using Decimal arithmetic to avoid IEEE-754 drift
         delta_reads = actual_reads - reserved_reads
-        delta_cost = delta_reads * cost_per_read
+        delta_cost_dec = _quantize_usd(Decimal(delta_reads) * cost_per_read_dec)
         
         # Apply delta (charge or refund)
         new_reads = ledger.x_reads + delta_reads
-        new_cost = ledger.x_cost_usd + delta_cost
+        new_cost_dec = _quantize_usd(_to_decimal(ledger.x_cost_usd) + delta_cost_dec)
         
         # Clamp at zero (never go negative)
         if new_reads < 0:
@@ -462,17 +489,17 @@ def reconcile_x_reads(
                 f"from {ledger.x_reads:.1f}, clamping to 0 "
                 f"(workflow_id={workflow_id}, activity_id={activity_id})"
             )
-        if new_cost < 0:
+        if new_cost_dec < _ZERO:
             import logging
             logger = logging.getLogger(__name__)
             logger.warning(
-                f"Zero floor clamped over-refund: would refund ${abs(new_cost):.4f} "
+                f"Zero floor clamped over-refund: would refund ${abs(float(new_cost_dec)):.4f} "
                 f"from ${ledger.x_cost_usd:.4f}, clamping to $0.00 "
                 f"(workflow_id={workflow_id}, activity_id={activity_id})"
             )
         
         ledger.x_reads = max(0.0, new_reads)
-        ledger.x_cost_usd = max(0.0, new_cost)
+        ledger.x_cost_usd = float(max(_ZERO, new_cost_dec))
         ledger.last_updated = datetime.now(timezone.utc).isoformat()
         
         # Record reconciliation for idempotency
@@ -622,15 +649,15 @@ def _close_inference_reservation(
     settings = get_settings()
     attempt = _resolve_attempt(attempt)
     
-    reserved_cost = (
-        reserved_input * settings.inference_input_token_cost_usd +
-        reserved_output * settings.inference_output_token_cost_usd
+    input_rate_dec = _to_decimal(settings.inference_input_token_cost_usd)
+    output_rate_dec = _to_decimal(settings.inference_output_token_cost_usd)
+    reserved_cost_dec = _quantize_usd(
+        Decimal(reserved_input) * input_rate_dec + Decimal(reserved_output) * output_rate_dec
     )
-    
-    actual_cost = (
-        actual_input * settings.inference_input_token_cost_usd +
-        actual_output * settings.inference_output_token_cost_usd
+    actual_cost_dec = _quantize_usd(
+        Decimal(actual_input) * input_rate_dec + Decimal(actual_output) * output_rate_dec
     )
+    actual_cost = float(actual_cost_dec)
     
     # One identity for the reservation and its reconciliation (incl. UTC date)
     reconciliation_key = _reservation_key(
@@ -648,7 +675,8 @@ def _close_inference_reservation(
         ).first()
         
         if existing:
-            # Already reconciled, return the actual cost
+            # Already reconciled, release write transaction and return the actual cost
+            db.rollback()
             return actual_cost
         
         # Get ledger for reservation date (not today)
@@ -668,23 +696,23 @@ def _close_inference_reservation(
             )
             db.add(ledger)
         
-        # Calculate delta
-        delta_cost = actual_cost - reserved_cost
+        # Calculate delta using Decimal arithmetic to avoid IEEE-754 drift
+        delta_cost_dec = _quantize_usd(actual_cost_dec - reserved_cost_dec)
         
         # Apply delta (charge or refund)
-        new_cost = ledger.inference_cost_usd + delta_cost
+        new_cost_dec = _quantize_usd(_to_decimal(ledger.inference_cost_usd) + delta_cost_dec)
         
         # Clamp at zero (never go negative)
-        if new_cost < 0:
+        if new_cost_dec < _ZERO:
             import logging
             logger = logging.getLogger(__name__)
             logger.warning(
-                f"Zero floor clamped over-refund: would refund ${abs(new_cost):.6f} "
+                f"Zero floor clamped over-refund: would refund ${abs(float(new_cost_dec)):.6f} "
                 f"from ${ledger.inference_cost_usd:.6f}, clamping to $0.00 "
                 f"(workflow_id={workflow_id}, activity_id={activity_id})"
             )
         
-        ledger.inference_cost_usd = max(0.0, new_cost)
+        ledger.inference_cost_usd = float(max(_ZERO, new_cost_dec))
         if released:
             # The call was counted when reserved; it was never sent.
             ledger.inference_calls = max(0, (ledger.inference_calls or 0) - 1)
@@ -865,7 +893,7 @@ class InferenceMeter:
     @property
     def cost_usd(self) -> float:
         """Cost counted so far: actual for settled calls, reserved for open or kept."""
-        return sum(c.cost_usd for c in self.calls)
+        return float(_quantize_usd(sum((_to_decimal(c.cost_usd) for c in self.calls), _ZERO)))
 
     def summary(self) -> str:
         if not self.calls:
@@ -982,6 +1010,7 @@ def set_kill_switch(enabled: bool):
     """
     db = get_db()
     try:
+        db.execute(text("BEGIN IMMEDIATE"))
         global_setting = db.query(GlobalSettingsDB).filter(
             GlobalSettingsDB.key == "kill_switch"
         ).first()
@@ -998,5 +1027,8 @@ def set_kill_switch(enabled: bool):
             global_setting.last_updated = datetime.now(timezone.utc).isoformat()
         
         db.commit()
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
