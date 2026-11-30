@@ -10,7 +10,6 @@ Provides endpoints for:
 import asyncio
 from collections import deque
 import hashlib
-import hmac
 import inspect
 import ipaddress
 import json
@@ -20,6 +19,7 @@ import sys
 import time
 import unicodedata
 from typing import List, Optional
+from urllib.parse import urlsplit
 from datetime import datetime
 from contextlib import asynccontextmanager
 
@@ -63,6 +63,7 @@ from backend.gate.product_link import product_url_error
 from backend.gate.written_check import MAX_FEATURE_TERM_WORDS, clean_feature_terms, feature_term_words
 from backend.budget import get_today_budget
 from backend.skipped_accounts import (
+    HANDLE_PATTERN,
     add_skipped_accounts,
     get_skipped_accounts,
     normalize_handles,
@@ -100,6 +101,9 @@ temporal_client: Optional[Client] = None
 _plain_brief_suggester: Optional[PlainBriefSuggester] = None
 
 
+_LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
 def _is_loopback_host(host: str) -> bool:
     normalized = host.strip().lower().strip("[]")
     if normalized == "localhost":
@@ -114,6 +118,43 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(c) < 32 or ord(c) == 127 or unicodedata.category(c) == "Cc" for c in value)
 
 
+def _is_allowed_host_header(host: str) -> bool:
+    """Only allow loopback Host headers (localhost, 127.0.0.1, [::1], any port)
+    to defend against DNS rebinding from malicious browser tabs."""
+    if not host or any(c.isspace() or c in "/@\\" for c in host) or _has_control_chars(host):
+        return False
+    try:
+        parts = urlsplit(f"http://{host}")
+        _ = parts.port  # validates numeric port range when present
+    except ValueError:
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if parts.path or parts.query or parts.fragment:
+        return False
+    return (parts.hostname or "").lower() in _LOOPBACK_HOSTNAMES
+
+
+def _is_allowed_origin_header(origin: str) -> bool:
+    """When an Origin header is present, only allow loopback http origins
+    (http://localhost[:port], http://127.0.0.1[:port], http://[::1][:port])
+    to block cross-site requests from other tabs."""
+    if not origin or any(c.isspace() for c in origin) or _has_control_chars(origin):
+        return False
+    try:
+        parts = urlsplit(origin)
+        _ = parts.port
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "http":
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if not parts.netloc or parts.path or parts.query or parts.fragment:
+        return False
+    return (parts.hostname or "").lower() in _LOOPBACK_HOSTNAMES
+
+
 class SlidingWindowRateLimiter:
     """In-memory sliding-window rate limiter."""
 
@@ -122,23 +163,32 @@ class SlidingWindowRateLimiter:
         self._clock = clock
         self._timestamps: deque[float] = deque()
 
-    def allow(self, limit: int) -> tuple[bool, int]:
+    def allow(self, limit: int) -> tuple[bool, int, Optional[float]]:
         """Record an attempt if under `limit` within the sliding window.
 
-        Returns (allowed, retry_after_seconds). A non-positive `limit` disables
-        rate limiting.
+        Returns (allowed, retry_after_seconds, token). A non-positive `limit`
+        disables rate limiting (token is None).
         """
         if limit <= 0:
-            return True, 0
+            return True, 0, None
         now = self._clock()
         cutoff = now - self._window_seconds
         while self._timestamps and self._timestamps[0] <= cutoff:
             self._timestamps.popleft()
         if len(self._timestamps) >= limit:
             retry_after = max(1, math.ceil(self._window_seconds - (now - self._timestamps[0])))
-            return False, retry_after
+            return False, retry_after, None
         self._timestamps.append(now)
-        return True, 0
+        return True, 0, now
+
+    def refund(self, token: Optional[float]) -> None:
+        """Release a recorded slot (e.g., when a request is refused locally before any fetch)."""
+        if token is None:
+            return
+        try:
+            self._timestamps.remove(token)
+        except ValueError:
+            pass
 
     def reset(self) -> None:
         self._timestamps.clear()
@@ -202,10 +252,9 @@ async def lifespan(app: FastAPI):
     global temporal_client
     settings = get_settings()
 
-    if not _is_loopback_host(settings.api_host) and not settings.api_auth_token:
+    if not _is_loopback_host(settings.api_host):
         logger.warning(
-            "API is bound to non-loopback host %r without API_AUTH_TOKEN configured; "
-            "set API_AUTH_TOKEN to protect /api/* endpoints.",
+            "API is bound to non-loopback host %r; this app is intended for local loopback access only.",
             settings.api_host,
         )
 
@@ -239,37 +288,30 @@ app = FastAPI(
 )
 
 
-@app.middleware("http")
-async def api_auth_middleware(request: Request, call_next):
-    """Require Bearer authentication on /api/* when API_AUTH_TOKEN is configured."""
-    if request.method != "OPTIONS" and (request.url.path == "/api" or request.url.path.startswith("/api/")):
-        token = get_settings().api_auth_token
-        if token:
-            auth_header = request.headers.get("authorization", "")
-            scheme, _, credentials = auth_header.partition(" ")
-            if (
-                scheme.lower() != "bearer"
-                or not credentials
-                or not hmac.compare_digest(credentials.encode("utf-8"), token.encode("utf-8"))
-            ):
-                return error_response(401, "unauthorized", "Unauthorized")
-    return await call_next(request)
-
-
-# CORS middleware (added after auth middleware so it runs outermost: handles
-# OPTIONS preflight and attaches CORS headers even on 401 responses)
+# CORS middleware for loopback browser origins (Vite dev server on 3000/5173
+# or any loopback port). Added before the Host/Origin guard so the guard runs
+# outermost and rejects DNS-rebinding or cross-site requests before CORS.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
     allow_credentials=True,
     allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["Content-Type", "Authorization"],
+    allow_headers=["Content-Type"],
 )
+
+
+@app.middleware("http")
+async def loopback_host_origin_middleware(request: Request, call_next):
+    """Defend this local-only API against DNS rebinding and cross-site browser
+    requests by requiring a loopback Host header and (when present) a loopback
+    http Origin header."""
+    host = request.headers.get("host", "")
+    if not _is_allowed_host_header(host):
+        return error_response(403, "forbidden", "Disallowed Host header")
+    origin = request.headers.get("origin")
+    if origin is not None and not _is_allowed_origin_header(origin):
+        return error_response(403, "forbidden", "Disallowed Origin header")
+    return await call_next(request)
 
 
 @app.exception_handler(Exception)
@@ -377,7 +419,7 @@ def review_error_response(exc: Exception, action: str, workflow_id: Optional[str
         return error_response(404, "not_found", f"Review not found or no longer running: {exc.message}")
     reason = exc.cause if isinstance(exc, WorkflowUpdateFailedError) else exc
     logger.error(f"{action} failed: {reason}", exc_info=exc)
-    return error_response(500, "server_error", f"{action} failed due to an internal error")
+    return error_response(500, "server_error", f"{action} failed: {reason}")
 
 
 def stored_failing_sentences(workflow_id: str, results_ref: Optional[dict] = None) -> List[str]:
@@ -475,7 +517,6 @@ def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
     return False
 
 
-MAX_ACCOUNT_CHARS = 64
 MAX_TOPIC_CHARS = 100
 MAX_QUERY_CHARS = 512
 MAX_PRODUCT_NAME_CHARS = 80
@@ -506,12 +547,12 @@ class StartWatchRequest(BaseModel):
     @classmethod
     def account_is_valid(cls, value: str) -> str:
         account = value.strip()
+        if account.startswith("@"):
+            account = account[1:].strip()
         if not account:
             raise ValueError("Account is required")
-        if len(account) > MAX_ACCOUNT_CHARS:
-            raise ValueError(f"Account must be at most {MAX_ACCOUNT_CHARS} characters")
-        if any(c.isspace() or c in ":/?#" for c in account) or _has_control_chars(account):
-            raise ValueError("Account cannot contain whitespace, control characters, or ':', '/', '?', '#'")
+        if not HANDLE_PATTERN.match(account):
+            raise ValueError("Account must be a valid X handle (1-15 letters, digits or underscores)")
         return account
 
     @field_validator("topic")
@@ -522,8 +563,8 @@ class StartWatchRequest(BaseModel):
             raise ValueError("Topic is required")
         if len(topic) > MAX_TOPIC_CHARS:
             raise ValueError(f"Topic must be at most {MAX_TOPIC_CHARS} characters")
-        if any(c in ":/?#" for c in topic) or _has_control_chars(topic):
-            raise ValueError("Topic cannot contain control characters or ':', '/', '?', '#'")
+        if _has_control_chars(topic):
+            raise ValueError("Topic cannot contain control characters")
         return topic
 
     @field_validator("query")
@@ -735,7 +776,7 @@ async def start_watch(request: StartWatchRequest):
                 ),
             )
         logger.error("Start watch failed for %s: %s", workflow_id, e, exc_info=e)
-        return error_response(500, "server_error", "Failed to start watch due to an internal error")
+        return error_response(500, "server_error", f"Failed to start watch: {e}")
 
 
 @app.get("/api/reviews")
@@ -1035,7 +1076,7 @@ async def get_brief_suggestion_cost():
 async def post_brief_suggestions(request: BriefSuggestionsRequest):
     """Read the product page and return checked suggestions; store nothing."""
     settings = get_settings()
-    allowed, retry_after = _suggest_rate_limiter.allow(settings.suggest_rate_limit_per_min)
+    allowed, retry_after, rate_token = _suggest_rate_limiter.allow(settings.suggest_rate_limit_per_min)
     if not allowed:
         response = error_response(
             429,
@@ -1050,6 +1091,8 @@ async def post_brief_suggestions(request: BriefSuggestionsRequest):
             request.product_url, request.product_brief, request.product_name, fetcher, suggester,
         )
     except (PageFetchError, BriefSuggestionError) as e:
+        if e.code in (URL_INVALID, URL_REFUSED, BRIEF_TOO_LONG):
+            _suggest_rate_limiter.refund(rate_token)
         return error_response(BRIEF_SUGGESTION_ERRORS.get(e.code, 422), e.code, e.message)
     except ApplicationError as e:
         # The budget's own refusals (daily cap, kill switch) say why; any

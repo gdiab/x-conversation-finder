@@ -1,38 +1,48 @@
 """API security hardening and performance tests.
 
 Covers:
-- Optional Bearer token auth on /api/* and non-loopback startup warning
-- Sliding-window rate limiting on POST /api/brief/suggestions
-- CORS origins (3000 & 5173), DELETE method, Authorization header
-- Input validation on StartWatchRequest and /api/reviews/{workflow_id}*
-- Safe 500 error responses (no raw exception strings leaked)
+- Loopback Host and Origin allowlist middleware (DNS rebinding & cross-site defense)
+- Non-loopback API_HOST startup warning
+- Sliding-window rate limiting on POST /api/brief/suggestions (skipping local refusals)
+- CORS origins (loopback ports) and DELETE method
+- Input validation on StartWatchRequest (X handle account, punctuation in topics) and workflow_id
+- End-to-end watch -> list -> get -> edit -> approve flow for a topic with /, :, ?, #
+- 500 error responses preserving cause detail for the local owner
 - Offloading sync SQLite calls via asyncio.to_thread
 - Reusing PlainBriefSuggester singleton and closing its client on shutdown
 - GET /api/reviews ?status= filtering and ETag / If-None-Match 304 responses
 """
 
+import asyncio
 import json
 import logging
 import threading
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import httpx
 import pytest
 from pydantic import ValidationError
 from temporalio.client import WorkflowUpdateFailedError
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Worker
 
 from backend import api
 from backend.activities.store_activities import StoreCardInput, store_card
+from backend.adapters import FakeClaimChecker, FakeReplyAgent, FakeXClient
 from backend.adapters.fake_brief_suggester import FakeBriefSuggester
 from backend.adapters.fake_page_fetcher import FakePageFetcher
 from backend.brief_suggestions import MAX_BRIEF_BYTES
 from backend.config import get_settings
 from backend.models import Evidence, ReviewCard
+from backend.ports.page_fetcher import URL_REFUSED, PageFetchError
+from backend.worker import build_activities
+from backend.workflows import ReviewWorkflow, TopicWatchWorkflow
 
 
 @pytest.fixture
 def http():
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://localhost:8000")
 
 
 def _watch_payload(**overrides):
@@ -71,69 +81,83 @@ async def _seed_card(sample_post, workflow_id: str, status: str):
     await store_card(StoreCardInput(card=card, idempotency_key=f"seed:{workflow_id}"))
 
 
-# ---------- Bearer auth & lifespan startup warning ----------
+# ---------- Host & Origin allowlist + lifespan startup warning ----------
 
 
 @pytest.mark.asyncio
-async def test_bearer_auth_protects_api_routes_when_token_configured(http, monkeypatch):
-    monkeypatch.setenv("API_AUTH_TOKEN", "s3cr3t-token-value")
-    get_settings.cache_clear()
-
-    async with http:
-        missing = await http.get("/api/reviews")
-        assert missing.status_code == 401
-        assert missing.json() == {"code": "unauthorized", "detail": "Unauthorized"}
-
-        wrong_scheme = await http.get("/api/reviews", headers={"Authorization": "Basic s3cr3t-token-value"})
-        assert wrong_scheme.status_code == 401
-        assert wrong_scheme.json() == {"code": "unauthorized", "detail": "Unauthorized"}
-
-        wrong_token = await http.get("/api/reviews", headers={"Authorization": "Bearer wrong"})
-        assert wrong_token.status_code == 401
-        assert wrong_token.json() == {"code": "unauthorized", "detail": "Unauthorized"}
-
-        # Valid token passes (case-insensitive scheme per RFC 9110)
-        ok = await http.get("/api/reviews", headers={"Authorization": "Bearer s3cr3t-token-value"})
-        assert ok.status_code == 200
-        assert ok.json() == {"cards": [], "count": 0}
-
-        ok_lower = await http.get("/api/budget", headers={"Authorization": "bearer s3cr3t-token-value"})
-        assert ok_lower.status_code == 200
+@pytest.mark.parametrize("host,origin", [
+    ("localhost:8000", "http://localhost:3000"),  # Vite dev proxy (changeOrigin: true)
+    ("127.0.0.1:8000", "http://127.0.0.1:3000"),
+    ("localhost", None),
+    ("127.0.0.1:8000", None),
+    ("[::1]:8000", None),
+    ("[::1]:8000", "http://[::1]:3000"),
+    ("localhost:8000", "http://localhost:5173"),
+])
+async def test_loopback_host_and_origin_allowed(host, origin):
+    headers = {"Host": host}
+    if origin is not None:
+        headers["Origin"] = origin
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://localhost:8000") as c:
+        resp = await c.get("/api/reviews", headers=headers)
+        assert resp.status_code == 200
+        assert resp.json() == {"cards": [], "count": 0}
 
 
 @pytest.mark.asyncio
-async def test_bearer_auth_handles_non_ascii_token_safely(http, monkeypatch):
-    monkeypatch.setenv("API_AUTH_TOKEN", "s3cr3t-token-value")
-    get_settings.cache_clear()
-    # Direct middleware call with non-ASCII header value must not raise TypeError
-    scope = {
-        "type": "http",
-        "method": "GET",
-        "path": "/api/reviews",
-        "headers": [(b"authorization", "Bearer café".encode("utf-8"))],
-        "query_string": b"",
-    }
-    request = api.Request(scope)
-
-    async def _next(_req):
-        raise AssertionError("Should not reach handler")
-
-    resp = await api.api_auth_middleware(request, _next)
-    assert resp.status_code == 401
-    assert json.loads(resp.body) == {"code": "unauthorized", "detail": "Unauthorized"}
+@pytest.mark.parametrize("bad_host", [
+    "evil.example",
+    "evil.example:8000",
+    "localhost.evil.example:8000",
+    "127.0.0.1.evil.example",
+    "192.168.1.5:8000",
+    "localhost:notaport",
+    "user@localhost:8000",
+    "",
+])
+async def test_dns_rebinding_host_rejected_with_403(bad_host):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://localhost:8000") as c:
+        resp = await c.get("/api/reviews", headers={"Host": bad_host})
+        assert resp.status_code == 403
+        assert resp.json()["code"] == "forbidden"
 
 
 @pytest.mark.asyncio
-async def test_lifespan_warns_when_non_loopback_without_auth_token(monkeypatch, caplog):
+@pytest.mark.parametrize("bad_origin", [
+    "https://evil.example",
+    "http://evil.example:3000",
+    "http://localhost.evil.example:3000",
+    "https://localhost:3000",
+    "null",
+    "",
+    "http://localhost:3000/extra-path",
+])
+async def test_cross_site_origin_rejected_with_403(bad_origin, monkeypatch):
+    class _SpyTemporal:
+        async def start_workflow(self, *args, **kwargs):
+            raise AssertionError("Temporal should not be called for cross-site Origin")
+
+    monkeypatch.setattr(api, "temporal_client", _SpyTemporal())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://localhost:8000") as c:
+        resp = await c.post(
+            "/api/watch/start",
+            json=_watch_payload(),
+            headers={"Host": "localhost:8000", "Origin": bad_origin},
+        )
+        assert resp.status_code == 403
+        assert resp.json()["code"] == "forbidden"
+
+
+@pytest.mark.asyncio
+async def test_lifespan_warns_when_non_loopback_host(monkeypatch, caplog):
     async def fake_connect(host, namespace):
         return SimpleNamespace()
 
     monkeypatch.setattr(api.Client, "connect", fake_connect)
     monkeypatch.setattr(api, "init_db", lambda: False)
 
-    # Non-loopback + empty token -> warning logged
+    # Non-loopback -> warning logged
     monkeypatch.setenv("API_HOST", "0.0.0.0")
-    monkeypatch.setenv("API_AUTH_TOKEN", "")
     get_settings.cache_clear()
     caplog.clear()
     with caplog.at_level(logging.WARNING):
@@ -141,26 +165,15 @@ async def test_lifespan_warns_when_non_loopback_without_auth_token(monkeypatch, 
             pass
     assert "non-loopback" in caplog.text.lower()
 
-    # Loopback + empty token -> no warning
+    # Loopback -> no warning
     for host in ("127.0.0.1", "localhost", "::1"):
         monkeypatch.setenv("API_HOST", host)
-        monkeypatch.setenv("API_AUTH_TOKEN", "")
         get_settings.cache_clear()
         caplog.clear()
         with caplog.at_level(logging.WARNING):
             async with api.lifespan(api.app):
                 pass
         assert "non-loopback" not in caplog.text.lower()
-
-    # Non-loopback + auth token set -> no warning
-    monkeypatch.setenv("API_HOST", "0.0.0.0")
-    monkeypatch.setenv("API_AUTH_TOKEN", "strong-token")
-    get_settings.cache_clear()
-    caplog.clear()
-    with caplog.at_level(logging.WARNING):
-        async with api.lifespan(api.app):
-            pass
-    assert "non-loopback" not in caplog.text.lower()
 
 
 # ---------- CORS ----------
@@ -173,28 +186,19 @@ async def test_lifespan_warns_when_non_loopback_without_auth_token(monkeypatch, 
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 ])
-async def test_cors_allows_dev_origins_delete_and_authorization(http, origin, monkeypatch):
-    monkeypatch.setenv("API_AUTH_TOKEN", "tok")
-    get_settings.cache_clear()
-
+async def test_cors_allows_loopback_origins_and_delete(http, origin):
     async with http:
         preflight = await http.options(
             "/api/settings/skipped-accounts/grok",
             headers={
                 "Origin": origin,
                 "Access-Control-Request-Method": "DELETE",
-                "Access-Control-Request-Headers": "Authorization, Content-Type",
+                "Access-Control-Request-Headers": "Content-Type",
             },
         )
         assert preflight.status_code == 200
         assert preflight.headers.get("access-control-allow-origin") == origin
         assert "DELETE" in preflight.headers.get("access-control-allow-methods", "")
-        assert "authorization" in preflight.headers.get("access-control-allow-headers", "").lower()
-
-        # 401 responses also carry CORS headers so browser clients can read the error
-        unauthorized = await http.get("/api/reviews", headers={"Origin": origin})
-        assert unauthorized.status_code == 401
-        assert unauthorized.headers.get("access-control-allow-origin") == origin
 
 
 @pytest.mark.asyncio
@@ -207,6 +211,7 @@ async def test_cors_rejects_unlisted_origin(http):
                 "Access-Control-Request-Method": "GET",
             },
         )
+        assert preflight.status_code == 403
         assert "access-control-allow-origin" not in preflight.headers
 
 
@@ -244,6 +249,38 @@ async def test_brief_suggestions_rate_limit_enforces_sliding_window(http, monkey
 
 
 @pytest.mark.asyncio
+async def test_brief_suggestions_url_refused_does_not_consume_rate_limit(http, monkeypatch):
+    limiter = api.SlidingWindowRateLimiter(window_seconds=60.0, clock=lambda: 1000.0)
+    monkeypatch.setattr(api, "_suggest_rate_limiter", limiter)
+    monkeypatch.setenv("SUGGEST_RATE_LIMIT_PER_MIN", "1")
+    get_settings.cache_clear()
+
+    class _RefusingFetcher:
+        async def fetch(self, url: str):
+            if "private" in url:
+                raise PageFetchError(URL_REFUSED, "Private address refused.")
+            return await FakePageFetcher(
+                {"https://example.com/relay": "Acme Relay delivers webhooks to your services."}
+            ).fetch(url)
+
+    monkeypatch.setattr(api, "brief_suggestion_adapters", lambda: (_RefusingFetcher(), FakeBriefSuggester()))
+
+    async with http:
+        refused = await http.post(
+            "/api/brief/suggestions",
+            json={"product_url": "https://private.example/relay", "product_brief": "Acme Relay.", "product_name": "Acme"},
+        )
+        assert refused.status_code == 400
+        assert refused.json()["code"] == "url_refused"
+
+        ok = await http.post(
+            "/api/brief/suggestions",
+            json={"product_url": "https://example.com/relay", "product_brief": "Acme Relay.", "product_name": "Acme"},
+        )
+        assert ok.status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_brief_suggestions_rate_limit_zero_disables_limiting(http, monkeypatch):
     monkeypatch.setenv("SUGGEST_RATE_LIMIT_PER_MIN", "0")
     get_settings.cache_clear()
@@ -262,15 +299,15 @@ async def test_brief_suggestions_rate_limit_zero_disables_limiting(http, monkeyp
 # ---------- StartWatchRequest validation ----------
 
 
-def test_start_watch_request_trims_valid_fields():
+def test_start_watch_request_trims_valid_fields_and_allows_topic_punctuation():
     req = api.StartWatchRequest(**_watch_payload(
-        account="  founder_1  ",
-        topic="  distributed systems  ",
+        account="  @founder_1  ",
+        topic="  AI/ML: v2? #1  ",
         query="  webhook retries  ",
         product_brief="\nAcme Relay delivers webhooks.\nSecond line.\n",
     ))
     assert req.account == "founder_1"
-    assert req.topic == "distributed systems"
+    assert req.topic == "AI/ML: v2? #1"
     assert req.query == "webhook retries"
     assert req.product_brief == "Acme Relay delivers webhooks.\nSecond line."
 
@@ -278,8 +315,10 @@ def test_start_watch_request_trims_valid_fields():
 @pytest.mark.parametrize("field,bad_value", [
     ("account", ""),
     ("account", "   "),
-    ("account", "a" * 65),
+    ("account", "@"),
+    ("account", "a" * 16),  # X handles are at most 15 chars
     ("account", "two words"),
+    ("account", "bad-handle"),
     ("account", "a:b"),
     ("account", "a/b"),
     ("account", "a?b"),
@@ -288,10 +327,6 @@ def test_start_watch_request_trims_valid_fields():
     ("topic", ""),
     ("topic", "   "),
     ("topic", "t" * 101),
-    ("topic", "topic:bad"),
-    ("topic", "topic/bad"),
-    ("topic", "topic?bad"),
-    ("topic", "topic#bad"),
     ("topic", "topic\nbad"),
     ("topic", "topic\x00bad"),
     ("query", ""),
@@ -306,6 +341,87 @@ def test_start_watch_request_trims_valid_fields():
 def test_start_watch_request_rejects_invalid_fields(field, bad_value):
     with pytest.raises(ValidationError):
         api.StartWatchRequest(**_watch_payload(**{field: bad_value}))
+
+
+@pytest.mark.asyncio
+async def test_topic_with_punctuation_works_end_to_end_via_encoded_workflow_id(monkeypatch):
+    """A topic containing '/', ':', '?' and '#' works end to end: start watch,
+    list cards, then get, edit and approve via the percent-encoded workflow ID."""
+    monkeypatch.setenv("X_CLIENT_ADAPTER", "fake")
+    monkeypatch.setenv("WATCH_POLL_INTERVAL_HOURS", "1")
+    monkeypatch.setenv("CONFIDENCE_THRESHOLD", "0.5")
+    get_settings.cache_clear()
+
+    topic = "AI/ML: v2? #1"
+    x_client = FakeXClient()
+    reply_agent = FakeReplyAgent()
+    claim_checker = FakeClaimChecker()
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        monkeypatch.setattr(api, "temporal_client", env.client)
+        async with Worker(
+            env.client,
+            task_queue="x-conversation-finder",
+            workflows=[TopicWatchWorkflow, ReviewWorkflow],
+            activities=build_activities(x_client, reply_agent, claim_checker),
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=api.app), base_url="http://localhost:8000"
+            ) as client:
+                start_resp = await client.post(
+                    "/api/watch/start",
+                    json=_watch_payload(
+                        account="founder_1",
+                        topic=topic,
+                        query="distributed systems",
+                        product_brief="Acme Relay helps teams handle eventual consistency in distributed systems.",
+                    ),
+                )
+                assert start_resp.status_code == 200
+                watch_id = start_resp.json()["workflow_id"]
+                assert watch_id == f"watch:founder_1:{topic}"
+
+                # Stop the watch after it spawns reviews so time-skipping stays bounded
+                cards = []
+                for _ in range(100):
+                    list_resp = await client.get("/api/reviews?status=pending")
+                    assert list_resp.status_code == 200
+                    cards = list_resp.json()["cards"]
+                    if cards:
+                        break
+                    await asyncio.sleep(0.05)
+                await env.client.get_workflow_handle(watch_id).signal("stop")
+
+                assert cards, "Expected TopicWatch to produce at least one pending card"
+                card = cards[0]
+                workflow_id = card["workflow_id"]
+                encoded_id = quote(workflow_id, safe="")
+
+                get_resp = await client.get(f"/api/reviews/{encoded_id}")
+                assert get_resp.status_code == 200
+                fetched = get_resp.json()
+                assert fetched["workflow_id"] == workflow_id
+
+                edit_resp = await client.post(
+                    f"/api/reviews/{encoded_id}/edit",
+                    json={"new_text": "Hey! What stack are you on?", "client_request_id": "edit-1"},
+                )
+                assert edit_resp.status_code == 200
+                edited_text = edit_resp.json()["new_text"]
+
+                after_edit = (await client.get(f"/api/reviews/{encoded_id}")).json()
+                approve_resp = await client.post(
+                    f"/api/reviews/{encoded_id}/approve",
+                    json={
+                        "posted_url": "https://x.com/founder_1/status/9999",
+                        "client_request_id": "approve-1",
+                        "post_anyway": True,
+                        "draft_text": edited_text,
+                        "draft_gate_state": after_edit["edited_text_gate_state"],
+                    },
+                )
+                assert approve_resp.status_code == 200
+                assert approve_resp.json()["message"] == "Approved"
 
 
 # ---------- workflow_id validation on /api/reviews/{workflow_id}* ----------
@@ -408,14 +524,14 @@ async def test_review_endpoints_allow_arbitrary_valid_review_ids(http, monkeypat
         assert seen == ["test-review-1"]
 
 
-# ---------- No raw exception strings leaked on 500 ----------
+# ---------- 500 responses preserve cause detail for the local owner ----------
 
 
 @pytest.mark.asyncio
-async def test_start_watch_500_logs_full_error_and_hides_raw_detail(http, monkeypatch, caplog):
+async def test_start_watch_500_logs_and_returns_cause_detail(http, monkeypatch, caplog):
     class _FailingTemporal:
         async def start_workflow(self, *args, **kwargs):
-            raise RuntimeError("sensitive internal dsn=postgres://admin:pw@internal:5432")
+            raise RuntimeError("temporal connection refused on 7233")
 
     monkeypatch.setattr(api, "temporal_client", _FailingTemporal())
 
@@ -427,14 +543,13 @@ async def test_start_watch_500_logs_full_error_and_hides_raw_detail(http, monkey
     assert resp.status_code == 500
     body = resp.json()
     assert body["code"] == "server_error"
-    assert "postgres://" not in body["detail"]
-    assert "sensitive internal" not in body["detail"]
-    assert "sensitive internal dsn=postgres://admin:pw@internal:5432" in caplog.text
+    assert "temporal connection refused on 7233" in body["detail"]
+    assert "temporal connection refused on 7233" in caplog.text
 
 
-def test_review_error_response_500_logs_full_error_and_hides_raw_detail(caplog):
-    secret = "internal-secret-stack-token-999"
-    exc = WorkflowUpdateFailedError(RuntimeError(secret))
+def test_review_error_response_500_logs_and_returns_cause_detail(caplog):
+    cause_detail = "boom-detail-999"
+    exc = WorkflowUpdateFailedError(RuntimeError(cause_detail))
     caplog.clear()
     with caplog.at_level(logging.ERROR):
         resp = api.review_error_response(exc, "Approve")
@@ -442,8 +557,8 @@ def test_review_error_response_500_logs_full_error_and_hides_raw_detail(caplog):
     assert resp.status_code == 500
     body = json.loads(resp.body)
     assert body["code"] == "server_error"
-    assert secret not in body["detail"]
-    assert secret in caplog.text
+    assert cause_detail in body["detail"]
+    assert cause_detail in caplog.text
 
 
 # ---------- PlainBriefSuggester singleton reuse and shutdown close ----------

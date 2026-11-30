@@ -40,7 +40,6 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     api_reload: bool = False
-    api_auth_token: str = ""
     suggest_rate_limit_per_min: int = Field(default=10, ge=0)
     
     # Budget limits

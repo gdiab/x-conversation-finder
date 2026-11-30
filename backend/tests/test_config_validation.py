@@ -45,12 +45,11 @@ def test_poll_interval_no_adapter_specified_uses_default_fake():
 
 def test_api_security_and_rate_limit_defaults(monkeypatch):
     """API defaults bind to loopback, disable reload, and cap suggestion rate."""
-    for var in ("API_HOST", "API_RELOAD", "API_AUTH_TOKEN", "SUGGEST_RATE_LIMIT_PER_MIN"):
+    for var in ("API_HOST", "API_RELOAD", "SUGGEST_RATE_LIMIT_PER_MIN"):
         monkeypatch.delenv(var, raising=False)
     settings = Settings(_env_file=None)
     assert settings.api_host == "127.0.0.1"
     assert settings.api_reload is False
-    assert settings.api_auth_token == ""
     assert settings.suggest_rate_limit_per_min == 10
 
 
@@ -63,10 +62,8 @@ def test_suggest_rate_limit_zero_disables_and_negative_is_rejected():
 def test_settings_env_override_case_insensitive(monkeypatch):
     monkeypatch.setenv("api_host", "localhost")
     monkeypatch.setenv("API_RELOAD", "true")
-    monkeypatch.setenv("API_AUTH_TOKEN", "secret-token")
     monkeypatch.setenv("SUGGEST_RATE_LIMIT_PER_MIN", "25")
     settings = Settings(_env_file=None)
     assert settings.api_host == "localhost"
     assert settings.api_reload is True
-    assert settings.api_auth_token == "secret-token"
     assert settings.suggest_rate_limit_per_min == 25
