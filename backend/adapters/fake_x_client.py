@@ -32,9 +32,15 @@ class FakeXClient(XClientPort):
         # Add more as needed for specific test cases
     }
     
-    def __init__(self, e2e_fixtures_path: Optional[str] = None):
+    def __init__(self, e2e_fixtures_path: Optional[str] = None, founder_username: Optional[str] = None):
+        """founder_username: the author of the synthetic reply posts (the
+        founder's replies that lookup_post makes up). The fake cannot know
+        who wrote them, so without it they carry no author handle ("") and
+        confirm_posted does not check the author; the real client always
+        reports one."""
         self.posts_database = self._generate_fake_posts()
         self.call_count = 0
+        self.founder_username = founder_username
         if e2e_fixtures_path:
             self.load_e2e_fixtures(e2e_fixtures_path)
     
@@ -68,12 +74,17 @@ class FakeXClient(XClientPort):
                 conversation_id=post_data["conversation_id"],
                 in_reply_to_user_id="founder",
                 reply_settings="everyone",
+                # Like X's referenced_tweets "replied_to"; fixtures without
+                # it reply to the post their conversation_id names
+                replied_to_id=post_data.get("replied_to_id", post_data["conversation_id"]),
             )
             self.posts_database.append(post)
         
         # Load reply-to-parent mappings if present
         for reply_id, parent_id in fixtures.get("reply_to_parent_map", {}).items():
             self.REPLY_TO_PARENT_MAP[reply_id] = parent_id
+        if fixtures.get("founder_username") and self.founder_username is None:
+            self.founder_username = fixtures["founder_username"]
     
     async def search_recent(
         self,
@@ -84,7 +95,8 @@ class FakeXClient(XClientPort):
         """
         Fake search returning synthetic posts.
         
-        Supports conversation_id: query syntax for testing followup replies.
+        Supports conversation_id: and in_reply_to_tweet_id: query syntax for
+        testing followup replies.
         Every returned post is billable (the fake drops none).
         """
         self.call_count += 1
@@ -99,13 +111,17 @@ class FakeXClient(XClientPort):
             else:
                 terms.append(term)
 
-        # Handle conversation_id:X query syntax
+        # Handle conversation_id:X and in_reply_to_tweet_id:X query syntax
         if len(terms) == 1 and terms[0].startswith("conversation_id:"):
             conversation_id = terms[0].split(":", 1)[1].strip()
             matching = [
                 p for p in self.posts_database
                 if p.conversation_id == conversation_id
             ]
+        elif len(terms) == 1 and terms[0].startswith("in_reply_to_tweet_id:"):
+            # As on X: the direct replies to that post
+            parent_id = terms[0].split(":", 1)[1].strip()
+            matching = [p for p in self.posts_database if p.replied_to_id == parent_id]
         else:
             matching = [
                 p for p in self.posts_database
@@ -135,15 +151,19 @@ class FakeXClient(XClientPort):
                 return post
         
         # If not found, generate a synthetic reply post for testing
-        # Use explicit mapping from REPLY_TO_PARENT_MAP instead of formula
-        conversation_id = self.REPLY_TO_PARENT_MAP.get(post_id, post_id)
+        # Use explicit mapping from REPLY_TO_PARENT_MAP instead of formula.
+        # The mapped parents are thread roots, so, as on X, the reply's
+        # conversation_id is the root's id and replied_to_id its parent's.
+        parent_id = self.REPLY_TO_PARENT_MAP.get(post_id)
+        conversation_id = parent_id or post_id
+        username = self.founder_username or ""
         
         return Post(
             id=post_id,
             text=f"This is a synthetic reply post {post_id}",
             author=Author(
                 id="author_fake",
-                username="fake_replier",
+                username=username,
                 name="Fake Replier",
                 followers_count=100,
                 verified=False,
@@ -156,7 +176,8 @@ class FakeXClient(XClientPort):
             conversation_id=conversation_id,
             in_reply_to_user_id="original_author",
             reply_settings="everyone",
-            url=f"https://x.com/fake_replier/status/{post_id}",
+            url=f"https://x.com/{username or 'fake_replier'}/status/{post_id}",
+            replied_to_id=parent_id,
         )
     
     def _generate_fake_posts(self) -> List[Post]:

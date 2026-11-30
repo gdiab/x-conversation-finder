@@ -105,6 +105,23 @@ def is_valid_phrase_id(phrase_id: str) -> bool:
     return phrase_id in _PHRASE_BY_ID
 
 
+_CONFUSABLES_TABLE = str.maketrans({
+    # Cyrillic
+    'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H',
+    'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'Ѕ': 'S',
+    'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x',
+    'У': 'Y', 'у': 'y',
+
+    # Greek
+    'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Ζ': 'Z', 'Η': 'H', 'Ι': 'I',
+    'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T',
+    'Υ': 'Y', 'Χ': 'X',
+    'α': 'a', 'β': 'b', 'γ': 'g', 'ε': 'e', 'ζ': 'z', 'η': 'h',
+    'ι': 'i', 'κ': 'k', 'μ': 'u', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+    'τ': 't', 'υ': 'y', 'χ': 'x',
+})
+
+
 def _apply_confusables_fold(text: str) -> str:
     """
     Apply confusables skeleton fold to detect homoglyphs.
@@ -115,27 +132,7 @@ def _apply_confusables_fold(text: str) -> str:
     - Fullwidth forms (handled by NFKC)
     - Mathematical alphanumerics (handled by NFKC)
     """
-    confusables = {
-        # Cyrillic
-        'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H',
-        'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'Ѕ': 'S',
-        'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x',
-        'У': 'Y', 'у': 'y',
-        
-        # Greek
-        'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Ζ': 'Z', 'Η': 'H', 'Ι': 'I',
-        'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T',
-        'Υ': 'Y', 'Χ': 'X',
-        'α': 'a', 'β': 'b', 'γ': 'g', 'ε': 'e', 'ζ': 'z', 'η': 'h',
-        'ι': 'i', 'κ': 'k', 'μ': 'u', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
-        'τ': 't', 'υ': 'y', 'χ': 'x',
-    }
-    
-    result = []
-    for char in text:
-        result.append(confusables.get(char, char))
-    
-    return ''.join(result)
+    return text.translate(_CONFUSABLES_TABLE)
 
 
 def normalize_for_closed_set(text: str) -> str:

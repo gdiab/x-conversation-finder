@@ -193,7 +193,12 @@ async def test_search_activity_counts_the_dropped_posts(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_check_followup_counts_the_dropped_posts(monkeypatch):
-    _serve(monkeypatch, lambda request: httpx.Response(200, json=SEARCH_BODY, request=request))
+    # 9002 replies to the founder's reply 8001, as X's referenced_tweets says
+    body = {**SEARCH_BODY, "data": [
+        {**t, "referenced_tweets": [{"type": "replied_to", "id": "8001"}]} if t["id"] == "9002" else t
+        for t in SEARCH_BODY["data"]
+    ]}
+    _serve(monkeypatch, lambda request: httpx.Response(200, json=body, request=request))
     activities = XActivities(HttpXClient("synthetic-token"))
 
     replies = await _env().run(

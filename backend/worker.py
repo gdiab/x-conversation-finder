@@ -101,51 +101,56 @@ async def main():
             "Valid options: 'fake', 'real'"
         )
     
-    # Reply agent adapter
-    if settings.reply_agent_adapter == "fake":
-        reply_agent = FakeReplyAgent()
-        claim_checker = FakeClaimChecker()
-    elif settings.reply_agent_adapter == "plain":
-        if not settings.openai_api_key:
-            logger.error("OPENAI_API_KEY is required when reply_agent_adapter=plain")
+    try:
+        # Reply agent adapter
+        if settings.reply_agent_adapter == "fake":
+            reply_agent = FakeReplyAgent()
+            claim_checker = FakeClaimChecker()
+        elif settings.reply_agent_adapter == "plain":
+            if not settings.openai_api_key:
+                logger.error("OPENAI_API_KEY is required when reply_agent_adapter=plain")
+                raise ValueError(
+                    "Plain reply agent selected but OPENAI_API_KEY is not configured. "
+                    "Set OPENAI_API_KEY in environment or use reply_agent_adapter=fake"
+                )
+            logger.info("Initializing plain reply agent with OpenAI API")
+            reply_agent = PlainReplyAgent()
+            # issue #12: the claim checker is its own adapter and its own call. It
+            # uses the same provider and model settings as the drafter.
+            claim_checker = PlainClaimChecker()
+        else:
+            logger.error(f"Unknown reply_agent_adapter: {settings.reply_agent_adapter}")
             raise ValueError(
-                "Plain reply agent selected but OPENAI_API_KEY is not configured. "
-                "Set OPENAI_API_KEY in environment or use reply_agent_adapter=fake"
+                f"Invalid reply_agent_adapter '{settings.reply_agent_adapter}'. "
+                "Valid options: 'fake', 'plain'"
             )
-        logger.info("Initializing plain reply agent with OpenAI API")
-        reply_agent = PlainReplyAgent()
-        # issue #12: the claim checker is its own adapter and its own call. It
-        # uses the same provider and model settings as the drafter.
-        claim_checker = PlainClaimChecker()
-    else:
-        logger.error(f"Unknown reply_agent_adapter: {settings.reply_agent_adapter}")
-        raise ValueError(
-            f"Invalid reply_agent_adapter '{settings.reply_agent_adapter}'. "
-            "Valid options: 'fake', 'plain'"
+        
+        logger.info(f"Draft mode: {settings.draft_mode}")
+        
+        logger.info(f"Connecting to Temporal at {settings.temporal_host}")
+        
+        client = await Client.connect(
+            settings.temporal_host,
+            namespace=settings.temporal_namespace,
         )
-    
-    logger.info(f"Draft mode: {settings.draft_mode}")
-    
-    logger.info(f"Connecting to Temporal at {settings.temporal_host}")
-    
-    client = await Client.connect(
-        settings.temporal_host,
-        namespace=settings.temporal_namespace,
-    )
-    
-    prepare_database()
-    logger.info("Starting worker")
-    
-    worker = Worker(
-        client,
-        task_queue="x-conversation-finder",
-        workflows=[ReviewWorkflow, TopicWatchWorkflow],
-        activities=build_activities(x_client, reply_agent, claim_checker, settings.draft_mode),
-    )
-    
-    logger.info("Worker running with injected adapters")
-    
-    await worker.run()
+        
+        prepare_database()
+        logger.info("Starting worker")
+        
+        worker = Worker(
+            client,
+            task_queue="x-conversation-finder",
+            workflows=[ReviewWorkflow, TopicWatchWorkflow],
+            activities=build_activities(x_client, reply_agent, claim_checker, settings.draft_mode),
+        )
+        
+        logger.info("Worker running with injected adapters")
+        
+        await worker.run()
+    finally:
+        aclose = getattr(x_client, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
 
 if __name__ == "__main__":

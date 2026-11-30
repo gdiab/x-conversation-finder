@@ -256,6 +256,24 @@ describe('ReviewCard: approve flow', () => {
     expect(screen.queryByText(/Edited text requires acknowledgement/)).not.toBeInTheDocument();
   });
 
+  it('sends the posted URL without the whitespace a paste brings', async () => {
+    const user = userEvent.setup();
+    const card = makeCard();
+    approveMock.mockResolvedValue();
+    render(<ReviewCard card={card} onUpdate={vi.fn()} />);
+
+    await user.type(screen.getAllByPlaceholderText('Paste URL of your posted reply')[0], '  https://x.example/me/status/9 ');
+    await user.click(screen.getByRole('button', { name: 'Approve' }));
+
+    expect(approveMock).toHaveBeenCalledWith(
+      card.workflow_id,
+      'https://x.example/me/status/9',
+      expect.stringMatching(/^req_/),
+      false,
+      { text: card.evidence.draft?.text ?? '', gateState: card.edited_text_gate_state },
+    );
+  });
+
   it('offers "Post Anyway" when the edit gate rejects the approve, and retries with post_anyway', async () => {
     const user = userEvent.setup();
     const onUpdate = vi.fn();
