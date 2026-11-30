@@ -682,7 +682,7 @@ async def test_failed_confirmation_can_be_retried_with_same_request_id(make_revi
             self.seen += 1
             post = await super().lookup_post(post_id)
             # First lookup: wrong conversation; later: a reply to post 1001
-            return post if self.seen == 1 else replace(post, conversation_id="1001")
+            return post if self.seen == 1 else replace(post, conversation_id="1001", replied_to_id="1001")
 
     x_acts = XActivities(NotYetVisibleClient())
     reply_acts = ReplyActivities(RecordingAgent())

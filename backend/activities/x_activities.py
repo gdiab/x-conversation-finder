@@ -1,5 +1,6 @@
 """X API activities with injected client."""
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Optional, List, Union
 
@@ -95,6 +96,10 @@ class LookupPostInput:
     idempotency_key: str
     # Issue #23: return a PostLookup (id and conversation only), not the post
     summary_only: bool = False
+    # confirm_posted: the watch's X handle. The PostLookup then reports
+    # whether the post's author is that account (by_author_account), so the
+    # author's handle never enters the workflow's history.
+    author_account: str = ""
 
 
 @dataclass
@@ -106,6 +111,19 @@ class CheckFollowupInput:
     # Issue #23: write the replies to this workflow's card and return their
     # count, so their text and authors never enter the Review's history
     store_on_card: bool = False
+
+
+def _normalize_handle(handle: str) -> str:
+    return (handle or "").strip().lstrip("@").lower()
+
+
+def _is_by_account(post: Post, account: str) -> Optional[bool]:
+    """Whether post's author is the X account `account` (None: not known)."""
+    account = _normalize_handle(account)
+    author = _normalize_handle(post.author.username if post.author else "")
+    if not account or not author:
+        return None
+    return author == account
 
 
 @dataclass
@@ -159,13 +177,14 @@ class XActivities:
                     type="InvalidPollInterval"
                 )
         
+        info = activity.info()
         settings = get_settings()
 
         # Issue #48: the founder's skipped accounts, read at each search, so
         # an edit applies at the watch's next search. X leaves out their
         # posts for each `-from:` operator that fits in the query; the
         # filter below drops the rest.
-        skipped = get_skipped_accounts()
+        skipped = await asyncio.to_thread(get_skipped_accounts)
         query, left_out = query_with_skips(input.query, skipped)
         if left_out:
             activity.logger.warning(
@@ -179,12 +198,14 @@ class XActivities:
         # adapter clamps to X's 10-100 range, not the raw max_results.
         reserved_reads = self._x_client.billable_max_results(input.max_results)
         try:
-            reserved_cost, reservation_date = reserve_x_budget(
+            reserved_cost, reservation_date = await asyncio.to_thread(
+                reserve_x_budget,
                 reads_needed=reserved_reads,
                 cost_per_read=settings.x_post_read_cost,
-                workflow_id=activity.info().workflow_id,
-                workflow_run_id=activity.info().workflow_run_id,
-                activity_id=activity.info().activity_id,
+                workflow_id=info.workflow_id,
+                workflow_run_id=info.workflow_run_id,
+                activity_id=info.activity_id,
+                attempt=info.attempt,
             )
         except BudgetExceeded as e:
             activity.logger.error(f"Budget exceeded: {e}")
@@ -198,13 +219,15 @@ class XActivities:
             )
         except Exception as e:
             if x_billed_nothing(e):
-                release_x_reservation(
+                await asyncio.to_thread(
+                    release_x_reservation,
                     reserved_reads=reserved_reads,
                     reservation_date=reservation_date,
-                    workflow_id=activity.info().workflow_id,
-                    workflow_run_id=activity.info().workflow_run_id,
-                    activity_id=activity.info().activity_id,
+                    workflow_id=info.workflow_id,
+                    workflow_run_id=info.workflow_run_id,
+                    activity_id=info.activity_id,
                     cost_per_read=settings.x_post_read_cost,
+                    attempt=info.attempt,
                 )
             raise
         
@@ -220,14 +243,16 @@ class XActivities:
         # Issue #17: X billed every post it returned, also the ones the
         # adapter dropped, so reconcile to the billable count, not len(posts).
         actual_reads = result.billable_reads
-        actual_cost = reconcile_x_reads(
+        actual_cost = await asyncio.to_thread(
+            reconcile_x_reads,
             reserved_reads=reserved_reads,
             actual_reads=actual_reads,
             reservation_date=reservation_date,
-            workflow_id=activity.info().workflow_id,
-            workflow_run_id=activity.info().workflow_run_id,
-            activity_id=activity.info().activity_id,
+            workflow_id=info.workflow_id,
+            workflow_run_id=info.workflow_run_id,
+            activity_id=info.activity_id,
             cost_per_read=settings.x_post_read_cost,
+            attempt=info.attempt,
         )
         
         if actual_reads != reserved_reads:
@@ -241,11 +266,12 @@ class XActivities:
         if input.store_posts:
             from backend.review_docs import store_posts
 
+            post_ids = await asyncio.to_thread(store_posts, posts)
             return SearchRecentOutput(
                 posts=[],
                 newest_id=result.newest_id,
                 cost_usd=actual_cost,
-                post_ids=store_posts(posts),
+                post_ids=post_ids,
             )
         return SearchRecentOutput(
             posts=posts,
@@ -271,20 +297,23 @@ class XActivities:
         """
         activity.logger.info(f"Looking up post {input.post_id} (key: {input.idempotency_key})")
         
-        if post_removal_recorded(input.post_id):
+        if await asyncio.to_thread(post_removal_recorded, input.post_id):
             activity.logger.info(f"Post {input.post_id}: removal already recorded; not asking X")
             return None
         
+        info = activity.info()
         settings = get_settings()
         
         # Reserve budget atomically (NB3: raise if over budget, never return None)
         try:
-            cost_usd, reservation_date = reserve_x_budget(
+            cost_usd, reservation_date = await asyncio.to_thread(
+                reserve_x_budget,
                 reads_needed=1,
                 cost_per_read=settings.x_post_read_cost,
-                workflow_id=activity.info().workflow_id,
-                workflow_run_id=activity.info().workflow_run_id,
-                activity_id=activity.info().activity_id,
+                workflow_id=info.workflow_id,
+                workflow_run_id=info.workflow_run_id,
+                activity_id=info.activity_id,
+                attempt=info.attempt,
             )
         except BudgetExceeded as e:
             activity.logger.error(f"Budget exceeded: {e}")
@@ -294,13 +323,15 @@ class XActivities:
             post = await self._x_client.lookup_post(input.post_id)
         except Exception as e:
             if x_billed_nothing(e):
-                release_x_reservation(
+                await asyncio.to_thread(
+                    release_x_reservation,
                     reserved_reads=1,
                     reservation_date=reservation_date,
-                    workflow_id=activity.info().workflow_id,
-                    workflow_run_id=activity.info().workflow_run_id,
-                    activity_id=activity.info().activity_id,
+                    workflow_id=info.workflow_id,
+                    workflow_run_id=info.workflow_run_id,
+                    activity_id=info.activity_id,
                     cost_per_read=settings.x_post_read_cost,
+                    attempt=info.attempt,
                 )
             raise
         
@@ -309,14 +340,16 @@ class XActivities:
         # X does not bill; post data the adapter could not convert raises
         # instead (above) and stays counted.
         actual_reads = 1 if post is not None else 0
-        cost_usd = reconcile_x_reads(
+        cost_usd = await asyncio.to_thread(
+            reconcile_x_reads,
             reserved_reads=1,
             actual_reads=actual_reads,
             reservation_date=reservation_date,
-            workflow_id=activity.info().workflow_id,
-            workflow_run_id=activity.info().workflow_run_id,
-            activity_id=activity.info().activity_id,
+            workflow_id=info.workflow_id,
+            workflow_run_id=info.workflow_run_id,
+            activity_id=info.activity_id,
             cost_per_read=settings.x_post_read_cost,
+            attempt=info.attempt,
         )
         if post:
             activity.logger.info(f"Found post {input.post_id}, cost ${cost_usd:.4f}")
@@ -324,7 +357,14 @@ class XActivities:
             activity.logger.info(f"Post {input.post_id} not found (deleted or 404), cost ${cost_usd:.4f}")
         
         if input.summary_only:
-            return PostLookup(post_id=post.id, conversation_id=post.conversation_id) if post else None
+            if post is None:
+                return None
+            return PostLookup(
+                post_id=post.id,
+                conversation_id=post.conversation_id,
+                replied_to_id=post.replied_to_id or "",
+                by_author_account=_is_by_account(post, input.author_account),
+            )
         return post
     
     @activity.defn(name="check_followup")
@@ -333,60 +373,70 @@ class XActivities:
         Check for replies to a posted reply.
         
         Per S-2: Reserves budget for X API reads.
-        Searches conversation_id:<reply_post_id> to find replies.
-        Returns list of reply posts.
+        Searches in_reply_to_tweet_id:<reply_post_id>, the direct replies to
+        the founder's reply, and keeps only posts whose replied_to parent is
+        that reply. (main searched conversation_id:<reply_post_id>, which on
+        X finds nothing: a thread's posts carry the root's conversation_id,
+        and the founder's reply is never a root.) One page of 10, as on
+        main: more direct replies than that are not listed.
+        Returns list of reply posts (or their count, with store_on_card).
         """
         activity.logger.info(
             f"Checking followup for reply {input.reply_post_id} (key: {input.idempotency_key})"
         )
         
+        info = activity.info()
         settings = get_settings()
         max_results = self._x_client.billable_max_results(10)
+        query = f"in_reply_to_tweet_id:{input.reply_post_id}"
         
         # Reserve budget atomically (S-2: check_followup must reserve)
         try:
-            reserved_cost, reservation_date = reserve_x_budget(
+            reserved_cost, reservation_date = await asyncio.to_thread(
+                reserve_x_budget,
                 reads_needed=max_results,
                 cost_per_read=settings.x_post_read_cost,
-                workflow_id=activity.info().workflow_id,
-                workflow_run_id=activity.info().workflow_run_id,
-                activity_id=activity.info().activity_id,
+                workflow_id=info.workflow_id,
+                workflow_run_id=info.workflow_run_id,
+                activity_id=info.activity_id,
+                attempt=info.attempt,
             )
         except BudgetExceeded as e:
             activity.logger.error(f"Budget exceeded: {e}")
             raise
         
-        # Search for posts in the conversation thread
-        query = f"conversation_id:{input.reply_post_id}"
         try:
-            result = await self._x_client.search_recent(
-                query=query,
-                max_results=max_results,
-            )
+            result = await self._x_client.search_recent(query=query, max_results=max_results)
         except Exception as e:
             if x_billed_nothing(e):
-                release_x_reservation(
+                await asyncio.to_thread(
+                    release_x_reservation,
                     reserved_reads=max_results,
                     reservation_date=reservation_date,
-                    workflow_id=activity.info().workflow_id,
-                    workflow_run_id=activity.info().workflow_run_id,
-                    activity_id=activity.info().activity_id,
+                    workflow_id=info.workflow_id,
+                    workflow_run_id=info.workflow_run_id,
+                    activity_id=info.activity_id,
                     cost_per_read=settings.x_post_read_cost,
+                    attempt=info.attempt,
                 )
             raise
         
-        posts = result.posts
+        # The operator already matches direct replies; the parent check keeps
+        # anything else off the card (other people's posts in the thread)
+        posts = [p for p in result.posts if p.replied_to_id == input.reply_post_id]
         # R5-B1: Reconcile budget to actual usage (two-way, idempotent);
         # issue #17: to every post X returned, dropped ones included
         actual_reads = result.billable_reads
-        actual_cost = reconcile_x_reads(
+        actual_cost = await asyncio.to_thread(
+            reconcile_x_reads,
             reserved_reads=max_results,
             actual_reads=actual_reads,
             reservation_date=reservation_date,
-            workflow_id=activity.info().workflow_id,
-            workflow_run_id=activity.info().workflow_run_id,
-            activity_id=activity.info().activity_id,
+            workflow_id=info.workflow_id,
+            workflow_run_id=info.workflow_run_id,
+            activity_id=info.activity_id,
             cost_per_read=settings.x_post_read_cost,
+            attempt=info.attempt,
         )
         
         if actual_reads != max_results:
@@ -397,7 +447,6 @@ class XActivities:
         )
         
         if input.store_on_card:
-            import asyncio
             from backend.activities.store_activities import (
                 UpdateCardInput,
                 _update_card_sync,
@@ -407,7 +456,7 @@ class XActivities:
             await asyncio.to_thread(
                 _update_card_sync,
                 UpdateCardInput(
-                    workflow_id=activity.info().workflow_id,
+                    workflow_id=info.workflow_id,
                     idempotency_key=input.idempotency_key,
                     followup_replies=[followup_reply_fields(p) for p in posts],
                     # a late attempt cannot replace its retry's replies

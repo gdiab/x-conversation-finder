@@ -32,6 +32,10 @@ class Post:
     in_reply_to_user_id: Optional[str] = None
     reply_settings: str = "everyone"
     url: str = ""
+    # The post this one replies to: X API v2's referenced_tweets entry of
+    # type "replied_to". None for a post that is not a reply, and in posts
+    # recorded before the field existed.
+    replied_to_id: Optional[str] = None
     
     def __post_init__(self):
         if not self.url:

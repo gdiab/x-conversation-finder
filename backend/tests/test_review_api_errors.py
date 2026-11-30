@@ -330,7 +330,7 @@ async def test_invalid_request_invalid_state_and_unknown_review(make_review_inpu
                 bad = await _post(http, workflow_id, "approve", posted_url=APPROVE_URL, **body)
                 assert (bad.status_code, bad.json()["code"]) == (422, "invalid_request"), body
             approved = await _post(
-                http, workflow_id, "approve", posted_url=APPROVE_URL, draft_text=shown, draft_gate_state=None,
+                http, workflow_id, "approve", posted_url=f" {APPROVE_URL}\n", draft_text=shown, draft_gate_state=None,
             )
             assert approved.status_code == 200, approved.text
             bad_url = await _post(http, workflow_id, "confirm_posted", reply_url="https://x.com/me")
@@ -339,6 +339,13 @@ async def test_invalid_request_invalid_state_and_unknown_review(make_review_inpu
             not_reply = await _post(http, workflow_id, "confirm_posted", reply_url="https://x.com/me/status/1002")
             assert (not_reply.status_code, not_reply.json()["code"]) == (422, "rejected")
             assert "is not a reply to target post" in not_reply.json()["detail"]
+            # A pasted URL with surrounding whitespace is trimmed before the
+            # workflow sees it (the fake's reply 9999 answers the target 1001)
+            pasted = await _post(
+                http, workflow_id, "confirm_posted", reply_url="  https://x.com/me/status/9999\n"
+            )
+            assert pasted.status_code == 200, pasted.text
+            assert pasted.json()["result"] == "Confirmed reply 9999"
 
             missing = "review:test:no_such_review"
             got = await http.get(f"/api/reviews/{missing}")
@@ -455,3 +462,16 @@ async def test_review_with_an_edit_accepted_before_the_card_was_stored_replays()
     fixture, workflow_id = EDIT_BEFORE_STORE_HISTORY
     history = WorkflowHistory.from_json(workflow_id, (FIXTURES / fixture).read_text())
     await Replayer(workflows=[ReviewWorkflow]).replay_workflow(history)
+
+
+@pytest.mark.parametrize("pasted,sent", [
+    # Someone else's handle never reaches the update argument (issue #23)
+    ("  https://x.com/someone_else/status/123?s=20\n", "https://x.com/i/web/status/123"),
+    ("https://mobile.twitter.com/Me/STATUS/123", "https://x.com/i/web/status/123"),
+    # Not an X status URL: sent trimmed, for the validator to reject
+    (" https://x.com/me ", "https://x.com/me"),
+])
+def test_the_confirm_url_is_trimmed_and_sent_without_its_handle(pasted, sent):
+    from backend.api import ConfirmPostedRequest
+
+    assert ConfirmPostedRequest(reply_url=pasted, client_request_id="r").reply_url == sent
