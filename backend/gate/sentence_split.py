@@ -13,7 +13,15 @@ import re
 import unicodedata
 from typing import List
 
+from backend.gate.non_claim_set import _apply_confusables_fold
 from backend.gate.sentence_boundary import END, LIKELY_END, sentence_terminator, word_boundary
+
+_QUOTE_TRANSLATION = str.maketrans({
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2018": "'",
+    "\u2019": "'",
+})
 
 
 def split_into_sentences(text: str) -> List[str]:
@@ -91,11 +99,10 @@ def normalize_text(text: str) -> str:
     text = unicodedata.normalize('NFKC', text)
     
     # Apply confusables fold
-    from backend.gate.non_claim_set import _apply_confusables_fold
     text = _apply_confusables_fold(text)
-    
-    # Normalize quote characters to standard ASCII quotes
-    text = text.replace('"', '"').replace('"', '"').replace(''', "'").replace(''', "'")
+
+    # Normalize curly quote characters to standard ASCII quotes
+    text = text.translate(_QUOTE_TRANSLATION)
     
     # Casefold (more aggressive than lowercase for international text)
     text = text.casefold()

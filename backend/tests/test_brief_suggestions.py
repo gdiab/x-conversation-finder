@@ -105,6 +105,37 @@ def test_the_quote_check_is_word_for_word_apart_from_spacing_quotes_and_markup()
     assert not quote_in_text(None, page)
 
 
+async def test_suggest_brief_additions_normalizes_page_text_once(monkeypatch):
+    from backend import brief_suggestions
+    from backend.gate import reply_fit
+
+    calls = []
+    real_quote_form = reply_fit.quote_form
+
+    def _spy(text: str) -> str:
+        calls.append(text)
+        return real_quote_form(text)
+
+    monkeypatch.setattr(brief_suggestions, "quote_form", _spy)
+    monkeypatch.setattr(reply_fit, "quote_form", _spy)
+
+    response = SuggestResponse(
+        suggestions=[
+            _suggestion("Acme Relay runs on macOS and Linux.", "Runs on macOS (Apple Silicon) and Linux x86-64."),
+            _suggestion("Acme Relay needs no API key.", "no API key is needed"),
+        ],
+        flags=[
+            RawFlag("b2", "contradicted", "The page says three.", "Relay retries a failed delivery up to three times."),
+            RawFlag("b1", "contradicted", "Not on page.", "Relay never delivers webhooks."),
+        ],
+    )
+    result, _, _ = await _suggest(response)
+
+    assert len(result["suggestions"]) == 2
+    assert len(result["flags"]) == 1
+    assert calls.count(PAGE) == 1
+
+
 async def test_short_quotes_repeats_and_sentences_the_brief_has_are_dropped():
     result, _, _ = await _suggest(SuggestResponse(suggestions=[
         _suggestion("Acme Relay runs on macOS.", "macOS"),
@@ -432,6 +463,7 @@ HTML = b"""<html><head><title>T</title><script>steal()</script></head>
 @pytest.mark.parametrize("address", [
     "127.0.0.1", "10.1.2.3", "172.16.0.5", "192.168.1.1", "169.254.169.254", "0.0.0.0", "100.64.0.1",
     "::1", "fe80::1", "fc00::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1", "2002:7f00:1::", "64:ff9b::a00:1",
+    "::127.0.0.1", "::10.0.0.1", "::169.254.169.254", "::93.184.215.14",
     "224.0.0.1", "ff02::1",
 ])
 def test_private_loopback_and_other_non_public_addresses_are_not_public(address):
@@ -449,6 +481,8 @@ def test_public_addresses_are_public(address):
     {"example.com": ["169.254.169.254"]},
     {"example.com": ["93.184.215.14", "192.168.0.2"]},  # one private answer is enough to refuse
     {"example.com": ["::ffff:127.0.0.1"]},
+    {"example.com": ["::127.0.0.1"]},
+    {"example.com": ["::10.0.0.1"]},
 ])
 async def test_a_host_that_resolves_to_a_private_address_is_refused_without_a_request(table):
     fetcher, recorder = _fetcher({}, table)
@@ -674,3 +708,119 @@ async def test_an_address_that_cannot_be_connected_to_is_skipped_for_the_next_ch
 
 def test_html_text_drops_scripts_styles_and_head():
     assert html_to_text(HTML.decode()) == "Docs\nAcme Relay delivers & retries webhooks.\nRuns on Linux"
+
+
+async def test_redirect_to_another_host_on_same_ip_opens_fresh_tls_connection_per_hop():
+    """httpcore pools by (scheme, IP, port), not sni_hostname; a redirect from
+    host-a.example to host-b.example sharing an IP must establish a new TCP+TLS
+    connection and verify TLS for host-b.example instead of reusing host-a's."""
+    import httpcore
+    from httpcore._backends.mock import AsyncMockBackend, AsyncMockStream
+
+    shared_ip = "93.184.215.14"
+    tls_hosts = []
+    tcp_connects = []
+    responses = [
+        [
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: https://host-b.example/docs\r\n"
+            b"Content-Length: 0\r\n\r\n"
+        ],
+        [
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Content-Length: 22\r\n\r\n"
+            b"Acme Relay works fine."
+        ],
+    ]
+
+    class _SpyStream(AsyncMockStream):
+        async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            tls_hosts.append(server_hostname)
+            return await super().start_tls(ssl_context, server_hostname=server_hostname, timeout=timeout)
+
+    class _SpyBackend(AsyncMockBackend):
+        async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            tcp_connects.append((host, port))
+            return _SpyStream(list(responses.pop(0)))
+
+    class _PoolTransport(httpx.AsyncBaseTransport):
+        def __init__(self, pool):
+            self._pool = pool
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            core_req = httpcore.Request(
+                method=request.method,
+                url=httpcore.URL(
+                    scheme=request.url.raw_scheme,
+                    host=request.url.raw_host,
+                    port=request.url.port,
+                    target=request.url.raw_path,
+                ),
+                headers=request.headers.raw,
+                extensions=request.extensions,
+            )
+            core_resp = await self._pool.handle_async_request(core_req)
+            try:
+                body = await core_resp.aread()
+            finally:
+                await core_resp.aclose()
+            return httpx.Response(
+                status_code=core_resp.status,
+                headers=core_resp.headers,
+                stream=httpx.ByteStream(body),
+                extensions=core_resp.extensions,
+            )
+
+        async def aclose(self):
+            await self._pool.aclose()
+
+    pool = httpcore.AsyncConnectionPool(network_backend=_SpyBackend(buffer=[]))
+    transport = _PoolTransport(pool)
+    try:
+        fetcher = HttpPageFetcher(
+            60000,
+            resolver=_resolver({"host-a.example": [shared_ip], "host-b.example": [shared_ip]}),
+            transport=transport,
+        )
+        page = await fetcher.fetch("https://host-a.example/start")
+    finally:
+        await transport.aclose()
+
+    assert page.text == "Acme Relay works fine."
+    assert tcp_connects == [(shared_ip, 443), (shared_ip, 443)]
+    assert tls_hosts == ["host-a.example", "host-b.example"]
+
+
+async def test_redirect_uses_fresh_client_and_connection_close_per_hop(monkeypatch):
+    """Even without an injected transport, each hop opens its own AsyncClient
+    and sends Connection: close."""
+    from backend.adapters import http_page_fetcher
+
+    shared_ip = "93.184.215.14"
+    recorder = _Recorder({
+        ("host-a.example", "/start"): (302, {"location": "https://host-b.example/docs"}, b""),
+        ("host-b.example", "/docs"): (200, {"content-type": "text/plain"}, b"Acme Relay works fine."),
+    })
+    mock_transport = httpx.MockTransport(recorder)
+    real_client = httpx.AsyncClient
+    created_clients = []
+
+    def _spy_client(**kwargs):
+        kwargs["transport"] = mock_transport
+        client = real_client(**kwargs)
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(http_page_fetcher.httpx, "AsyncClient", _spy_client)
+    fetcher = HttpPageFetcher(
+        60000,
+        resolver=_resolver({"host-a.example": [shared_ip], "host-b.example": [shared_ip]}),
+    )
+    page = await fetcher.fetch("https://host-a.example/start")
+
+    assert page.text == "Acme Relay works fine."
+    assert len(created_clients) == 2
+    assert created_clients[0] is not created_clients[1]
+    assert [r.headers["connection"] for r in recorder.requests] == ["close", "close"]
+    assert [r.extensions["sni_hostname"] for r in recorder.requests] == ["host-a.example", "host-b.example"]

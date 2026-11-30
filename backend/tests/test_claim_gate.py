@@ -1477,3 +1477,12 @@ async def test_r14_s4_title_abbreviations_never_split():
     text2 = "Use e.g. Postgres or MySQL."
     sentences2 = split_into_sentences(text2)
     assert len(sentences2) == 1
+
+
+def test_normalize_text_converts_curly_double_and_single_quotes_to_ascii():
+    from backend.gate.sentence_split import normalize_text
+
+    assert normalize_text("\u201cHello\u201d") == '"hello"'
+    assert normalize_text("\u2018It\u2019s ready\u2019") == "'it's ready'"
+    assert normalize_text("Acme\u2019s \u201csmart\u201d relay") == "acme's \"smart\" relay"
+    assert normalize_text("It\u2019s \u201cfast\u201d") == normalize_text("It's \"fast\"")

@@ -22,6 +22,7 @@ quotes it.
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 import ipaddress
 import re
 import socket
@@ -75,6 +76,10 @@ async def system_resolver(host: str, port: int) -> List[str]:
     return [info[4][0] for info in infos]
 
 
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+_IPV4_COMPAT_PREFIX = ipaddress.ip_network("::/96")
+
+
 def is_public_address(address: str) -> bool:
     """Whether an IP address is one a public web server can have."""
     try:
@@ -82,13 +87,17 @@ def is_public_address(address: str) -> bool:
     except ValueError:
         return False
     if isinstance(ip, ipaddress.IPv6Address):
+        # ::/96 is the deprecated IPv4-compatible IPv6 range (RFC 4291);
+        # Python marks addresses such as ::127.0.0.1 and ::10.0.0.1 as is_global.
+        if ip in _IPV4_COMPAT_PREFIX:
+            return False
         # ::ffff:127.0.0.1 reaches 127.0.0.1; 2002::/16 (6to4) and the
         # NAT64 prefix embed an IPv4 address too
         if ip.ipv4_mapped is not None:
             return is_public_address(str(ip.ipv4_mapped))
         if ip.sixtofour is not None:
             return is_public_address(str(ip.sixtofour))
-        if ip in ipaddress.ip_network("64:ff9b::/96"):
+        if ip in _NAT64_PREFIX:
             return is_public_address(str(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)))
     return ip.is_global and not ip.is_multicast
 
@@ -220,40 +229,59 @@ class HttpPageFetcher(PageFetcherPort):
         except asyncio.TimeoutError:
             raise PageFetchError(FETCH_FAILED, "Reading the page took too long.")
 
-    async def _fetch(self, url: str) -> FetchedPage:
-        repo = github_repo(url)
+    @asynccontextmanager
+    async def _hop_client(self):
+        """A fresh client (and connection pool) for one request hop.
+
+        httpcore pools connections by (scheme, IP, port) rather than by
+        sni_hostname, so reusing a pool across a redirect to another host on
+        the same IP would reuse the first host's TLS connection without
+        verifying the second host's certificate.
+        """
+        if self._transport is not None:
+            yield httpx.AsyncClient(
+                timeout=REQUEST_TIMEOUT,
+                follow_redirects=False,
+                trust_env=False,
+                transport=self._transport,
+            )
+            return
         async with httpx.AsyncClient(
             timeout=REQUEST_TIMEOUT,
             follow_redirects=False,
             trust_env=False,
-            transport=self._transport,
+            limits=httpx.Limits(max_keepalive_connections=0),
         ) as client:
-            if repo:
-                owner, name = repo
-                api_url = f"{GITHUB_API}/repos/{quote(owner, safe='')}/{quote(name, safe='')}/readme"
-                status, headers, body, cut = await self._get(client, api_url, {
-                    "Accept": "application/vnd.github.raw+json",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                })
-                self._raise_for_github(status, headers)
+            yield client
+
+    async def _fetch(self, url: str) -> FetchedPage:
+        repo = github_repo(url)
+        if repo:
+            owner, name = repo
+            api_url = f"{GITHUB_API}/repos/{quote(owner, safe='')}/{quote(name, safe='')}/readme"
+            status, headers, body, cut = await self._get(api_url, {
+                "Accept": "application/vnd.github.raw+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            })
+            self._raise_for_github(status, headers)
+            text = self._decode(headers, body)
+            source = "github_readme"
+        else:
+            status, headers, body, cut = await self._get(url, {
+                "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,text/markdown;q=0.9",
+            })
+            self._raise_for_status(status)
+            content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type in _HTML_TYPES:
+                text = html_to_text(self._decode(headers, body))
+            elif content_type in _TEXT_TYPES:
                 text = self._decode(headers, body)
-                source = "github_readme"
             else:
-                status, headers, body, cut = await self._get(client, url, {
-                    "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,text/markdown;q=0.9",
-                })
-                self._raise_for_status(status)
-                content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                if content_type in _HTML_TYPES:
-                    text = html_to_text(self._decode(headers, body))
-                elif content_type in _TEXT_TYPES:
-                    text = self._decode(headers, body)
-                else:
-                    raise PageFetchError(
-                        UNSUPPORTED_CONTENT,
-                        f"The page is not HTML or text (content type {content_type or 'missing'}).",
-                    )
-                source = "web_page"
+                raise PageFetchError(
+                    UNSUPPORTED_CONTENT,
+                    f"The page is not HTML or text (content type {content_type or 'missing'}).",
+                )
+            source = "web_page"
         text = text.strip()
         if not text:
             raise PageFetchError(
@@ -265,24 +293,26 @@ class HttpPageFetcher(PageFetcherPort):
         return FetchedPage(url=url, source=source, text=text, truncated=cut or text_cut)
 
     async def _get(
-        self, client: httpx.AsyncClient, url: str, headers: dict
+        self, url: str, headers: dict
     ) -> Tuple[int, httpx.Headers, bytes, bool]:
         """GET through the guard, following up to MAX_REDIRECTS redirects, each
         checked like the first URL. Returns (status, headers, body, cut)."""
         for _ in range(MAX_REDIRECTS + 1):
             host, path = check_fetch_url(url)
-            response = await self._send(client, host, path, headers, await self._public_addresses(host))
-            try:
-                if response.status_code in _REDIRECT_STATUSES:
-                    location = response.headers.get("location")
-                    if not location:
-                        raise PageFetchError(FETCH_FAILED, "The site redirected without a location.")
-                    url = urljoin(url, location)
-                    continue
-                body, cut = await self._read_capped(response)
-                return response.status_code, response.headers, body, cut
-            finally:
-                await response.aclose()
+            addresses = await self._public_addresses(host)
+            async with self._hop_client() as client:
+                response = await self._send(client, host, path, headers, addresses)
+                try:
+                    if response.status_code in _REDIRECT_STATUSES:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise PageFetchError(FETCH_FAILED, "The site redirected without a location.")
+                        url = urljoin(url, location)
+                        continue
+                    body, cut = await self._read_capped(response)
+                    return response.status_code, response.headers, body, cut
+                finally:
+                    await response.aclose()
         raise PageFetchError(FETCH_FAILED, f"The site redirected more than {MAX_REDIRECTS} times.")
 
     async def _send(
@@ -303,6 +333,7 @@ class HttpPageFetcher(PageFetcherPort):
                     "Host": f"[{host}]" if ":" in host else host,
                     "User-Agent": USER_AGENT,
                     "Accept-Encoding": "gzip, deflate",
+                    "Connection": "close",
                     **headers,
                 },
                 extensions={"sni_hostname": host},
