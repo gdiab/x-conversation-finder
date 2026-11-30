@@ -83,7 +83,7 @@ cd backend
 python -m backend.api
 ```
 
-The API will be available at `http://localhost:8000`.
+The API will be available at `http://localhost:8000` (binds `127.0.0.1` by default; hot reload is off by default—set `API_RELOAD=true` to enable it).
 
 ### Terminal 4: Frontend Dev Server
 

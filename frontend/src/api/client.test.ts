@@ -143,6 +143,22 @@ describe('edit, nudge, confirm and skip errors (issue #15)', () => {
     expect(err.retryLater).toBe(true);
     expect(err.message).toBe(`${prefix}Cannot edit while a nudge is in progress. Retry after it completes.`);
   });
+
+  it.each([
+    ['approve', (id: string) => approveReview(id, 'https://x.example/me/status/9', 'req_1', false, SHOWN), 'approve'],
+    ['skip', (id: string) => skipReview(id, 'Not relevant', 'req_1'), 'skip'],
+    ['edit', (id: string) => editReview(id, 'Synthetic edit.', 'req_1'), 'edit'],
+    ['nudge', (id: string) => nudgeReview(id, 'Shorter', 'req_1'), 'nudge'],
+    ['confirm', (id: string) => confirmPostedReview(id, 'https://x.example/me/status/9', 'req_1'), 'confirm_posted'],
+  ])('%s URL-encodes workflowId in the request path', async (_name, call, action) => {
+    fetchMock.mockResolvedValue(new Response('{"message":"ok","new_text":"x","new_draft":"x"}', { status: 200 }));
+    const rawId = 'review:acct/topic?x=1#frag';
+
+    await call(rawId);
+
+    const [url] = fetchMock.mock.calls[0];
+    expect(url).toBe(`/api/reviews/${encodeURIComponent(rawId)}/${action}`);
+  });
 });
 
 describe('listReviews', () => {
