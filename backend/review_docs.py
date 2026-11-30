@@ -522,30 +522,3 @@ def remove_post_docs(db, post_id: str, workflow_ids: Iterable[str]) -> None:
     query.delete(synchronize_session=False)
     if ids:
         db.query(ReviewDocDB).filter(ReviewDocDB.workflow_id.in_(ids)).delete(synchronize_session=False)
-
-
-@_text_safe
-def prune_review_docs(workflow_id: str) -> int:
-    """Delete non-#run working documents for a terminal workflow.
-
-    Preserves the #run ownership marker so late activities from retired runs
-    are still dropped. Returns the number of working documents deleted.
-    """
-    db = get_db()
-    try:
-        db.execute(sql_text("BEGIN IMMEDIATE"))
-        deleted = (
-            db.query(ReviewDocDB)
-            .filter(
-                ReviewDocDB.workflow_id == workflow_id,
-                ReviewDocDB.slot != RUN_SLOT,
-            )
-            .delete(synchronize_session=False)
-        )
-        db.commit()
-        return int(deleted)
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()

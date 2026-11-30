@@ -187,9 +187,8 @@ def get_engine():
 
 def _sqlite_secure_delete(dbapi_connection, connection_record) -> None:
     """Issue #23: SQLite overwrites deleted content with zeros (removal duty,
-    ADR-0006), and sets busy_timeout so concurrent API/worker writes wait
-    instead of immediately failing with SQLITE_BUSY. Both are per-connection
-    settings, so every new connection of the pool sets them."""
+    ADR-0006), and sets busy_timeout explicitly to 5000 ms (matching Python's
+    sqlite3 default) on every new pooled connection."""
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute("PRAGMA secure_delete=ON")

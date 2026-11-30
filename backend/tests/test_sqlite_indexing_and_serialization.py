@@ -1,4 +1,4 @@
-"""Tests for SQLite indexing, concurrency, budget precision, review_docs batching/pruning,
+"""Tests for SQLite indexing, concurrency, budget precision, review_docs batching,
 and unified card/draft serialization.
 """
 
@@ -71,13 +71,7 @@ from backend.models.written import (
     VERDICT_SUPPORTED,
     WrittenDraftInfo,
 )
-from backend.review_docs import (
-    EVIDENCE_SLOT,
-    RUN_SLOT,
-    prune_review_docs,
-    save_doc,
-    store_posts,
-)
+from backend.review_docs import store_posts
 from backend.skipped_accounts import (
     MAX_SKIPPED_ACCOUNTS,
     add_skipped_accounts,
@@ -613,7 +607,7 @@ def test_set_kill_switch_uses_begin_immediate():
 
 
 # ---------------------------------------------------------------------------
-# 4. backend/review_docs.py: batched store_posts removal check & prune_review_docs
+# 4. backend/review_docs.py: batched store_posts removal check
 # ---------------------------------------------------------------------------
 
 
@@ -683,67 +677,15 @@ def test_store_posts_batches_removal_checks_across_stored_posts_and_cards():
         assert stored_ok.post_data["text"] == "normal post 0"
 
 
-def test_prune_review_docs_deletes_working_docs_and_keeps_run_marker():
-    """prune_review_docs deletes all non-#run documents for a terminal workflow
-    while preserving #run and other workflows' documents."""
-    wf_target = "review:test:terminal"
-    wf_other = "review:test:active"
-
-    with db_session() as db:
-        db.add_all([
-            ReviewDocDB(
-                workflow_id=wf_target,
-                slot=RUN_SLOT,
-                post_id="p1",
-                data={"owner": "run-1", "retired": []},
-                updated_at="2026-11-29T00:00:00Z",
-            ),
-            ReviewDocDB(
-                workflow_id=wf_target,
-                slot=EVIDENCE_SLOT,
-                post_id="p1",
-                data={"post_id": "p1"},
-                updated_at="2026-11-29T00:00:00Z",
-            ),
-            ReviewDocDB(
-                workflow_id=wf_target,
-                slot="draft:1",
-                post_id="p1",
-                data={"text": "hello"},
-                updated_at="2026-11-29T00:00:00Z",
-            ),
-            ReviewDocDB(
-                workflow_id=wf_other,
-                slot=EVIDENCE_SLOT,
-                post_id="p2",
-                data={"post_id": "p2"},
-                updated_at="2026-11-29T00:00:00Z",
-            ),
-        ])
-        db.commit()
-
-    deleted = prune_review_docs(wf_target)
-    assert deleted == 2
-    assert prune_review_docs(wf_target) == 0
-
-    with db_session() as db:
-        assert db.get(ReviewDocDB, (wf_target, RUN_SLOT)) is not None
-        assert db.get(ReviewDocDB, (wf_target, EVIDENCE_SLOT)) is None
-        assert db.get(ReviewDocDB, (wf_target, "draft:1")) is None
-        assert db.get(ReviewDocDB, (wf_other, EVIDENCE_SLOT)) is not None
-
-
 # ---------------------------------------------------------------------------
 # 5. Unified serialization, field drift fixes, and SentenceGateResult parity
 # ---------------------------------------------------------------------------
 
 
-def test_sentence_gate_result_models_have_matching_fields():
-    """Canonical SentenceGateResult in backend.models.review includes phrase_id
-    and matches the fields of claim_gate_activity.SentenceGateResult."""
-    model_fields = [(f.name, f.default) for f in fields(SentenceGateResult)]
-    gate_fields = [(f.name, f.default) for f in fields(GateSentenceGateResult)]
-    assert model_fields == gate_fields
+def test_sentence_gate_result_is_single_canonical_class():
+    """claim_gate_activity.SentenceGateResult re-exports the single canonical
+    SentenceGateResult from backend.models.review (including phrase_id)."""
+    assert SentenceGateResult is GateSentenceGateResult
 
     res = SentenceGateResult(
         sentence="Great question.",
