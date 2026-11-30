@@ -83,3 +83,177 @@ async def test_search_recent_fake_adapter_allows_zero_poll():
     except RuntimeError as e:
         # Expected: not in activity context (means validation passed)
         assert "Not in activity context" in str(e)
+
+
+@pytest.mark.asyncio
+async def test_check_followup_uses_explicit_conversation_id_and_filters_thread():
+    """When conversation_id differs from reply_post_id, check_followup queries the thread and filters out reply/older posts."""
+    import dataclasses
+    from temporalio.testing import ActivityEnvironment
+    from backend.activities.x_activities import CheckFollowupInput, XActivities
+    from backend.models import Author, Post
+    from backend.ports import SearchResult, XClientPort
+
+    calls = []
+
+    def _post(pid: str, conv_id: str) -> Post:
+        return Post(
+            id=pid,
+            text=f"Post {pid}",
+            author=Author(id=f"u_{pid}", username=f"user_{pid}", name=f"User {pid}", followers_count=10),
+            created_at="2026-11-29T00:00:00Z",
+            like_count=0,
+            reply_count=0,
+            repost_count=0,
+            quote_count=0,
+            conversation_id=conv_id,
+        )
+
+    class StubXClient(XClientPort):
+        async def search_recent(self, query, since_id=None, max_results=10):
+            calls.append((query, since_id, max_results))
+            # Simulate X returning root, older reply, founder's own reply, and a genuine follow-up
+            returned = [
+                _post("1000", "1000"),
+                _post("2500", "1000"),
+                _post("3000", "1000"),
+                _post("4000", "1000"),
+            ]
+            return SearchResult(posts=returned, newest_id="4000", billable_reads=4)
+
+        async def lookup_post(self, post_id):
+            return None
+
+    env = ActivityEnvironment()
+    env.info = dataclasses.replace(
+        env.info, workflow_id="review:test:conv", workflow_run_id="run-1", activity_id="1", attempt=1
+    )
+    x_activities = XActivities(StubXClient())
+    replies = await env.run(
+        x_activities.check_followup,
+        CheckFollowupInput(reply_post_id="3000", idempotency_key="k", conversation_id="1000"),
+    )
+
+    assert calls == [("conversation_id:1000", "3000", 10)]
+    assert [p.id for p in replies] == ["4000"]
+
+
+@pytest.mark.asyncio
+async def test_check_followup_http_client_reads_conversation_id_from_stored_card(monkeypatch):
+    """On real HttpXClient with conversation_id=None, check_followup resolves the thread conversation_id from review_cards."""
+    import dataclasses
+    import httpx
+    from temporalio.testing import ActivityEnvironment
+    from backend.activities.x_activities import CheckFollowupInput, XActivities
+    from backend.adapters.http_x_client import HttpXClient
+    from backend.database import ReviewCardDB, get_db
+
+    workflow_id = "review:test:http_followup_conv"
+    db = get_db()
+    try:
+        db.merge(
+            ReviewCardDB(
+                workflow_id=workflow_id,
+                post_data={"id": "2000", "conversation_id": "1000", "text": "Target reply"},
+                evidence_data={},
+                status="approved",
+                created_at="2026-11-29T00:00:00Z",
+                updated_at="2026-11-29T00:00:00Z",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    seen_params = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_params.append(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "3000",
+                        "text": "Founder reply",
+                        "author_id": "a_founder",
+                        "created_at": "2026-11-29T00:01:00Z",
+                        "conversation_id": "1000",
+                    },
+                    {
+                        "id": "4005",
+                        "text": "Follow-up question!",
+                        "author_id": "a_user",
+                        "created_at": "2026-11-29T00:02:00Z",
+                        "conversation_id": "1000",
+                    },
+                ],
+                "includes": {
+                    "users": [
+                        {"id": "a_founder", "username": "founder", "name": "Founder"},
+                        {"id": "a_user", "username": "alice", "name": "Alice"},
+                    ]
+                },
+            },
+            request=request,
+        )
+
+    http_client = HttpXClient("synthetic-token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    x_activities = XActivities(http_client)
+    env = ActivityEnvironment()
+    env.info = dataclasses.replace(
+        env.info, workflow_id=workflow_id, workflow_run_id="run-1", activity_id="2", attempt=1
+    )
+
+    try:
+        replies = await env.run(
+            x_activities.check_followup,
+            CheckFollowupInput(reply_post_id="3000", idempotency_key="k"),
+        )
+    finally:
+        await http_client._client.aclose()
+
+    assert seen_params[0]["query"] == "conversation_id:1000"
+    assert seen_params[0]["since_id"] == "3000"
+    assert [p.id for p in replies] == ["4005"]
+
+
+@pytest.mark.asyncio
+async def test_x_activities_to_thread_preserves_attempt_for_budget_reservations():
+    """Offloading DB calls via asyncio.to_thread explicitly passes attempt=info.attempt across retries."""
+    import dataclasses
+    from temporalio.testing import ActivityEnvironment
+    from backend.activities.x_activities import LookupPostInput, XActivities
+    from backend.adapters.fake_x_client import FakeXClient
+    from backend.database import BudgetReservationDB, get_db
+
+    x_activities = XActivities(FakeXClient())
+    for attempt in (1, 2):
+        env = ActivityEnvironment()
+        env.info = dataclasses.replace(
+            env.info,
+            workflow_id="review:test:attempt_thread",
+            workflow_run_id="run-thread-1",
+            activity_id="9",
+            attempt=attempt,
+        )
+        post = await env.run(
+            x_activities.lookup_post,
+            LookupPostInput(post_id="1001", idempotency_key="k"),
+        )
+        assert post is not None and post.id == "1001"
+
+    db = get_db()
+    try:
+        keys = sorted(
+            r.reservation_key
+            for r in db.query(BudgetReservationDB)
+            .filter(BudgetReservationDB.workflow_id == "review:test:attempt_thread")
+            .all()
+        )
+    finally:
+        db.close()
+
+    assert len(keys) == 2
+    assert any(":a1:" in k for k in keys)
+    assert any(":a2:" in k for k in keys)

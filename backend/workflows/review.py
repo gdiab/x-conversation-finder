@@ -22,6 +22,11 @@ from temporalio.exceptions import ActivityError, ApplicationError
 # Constants
 SECONDS_PER_DAY = 86400
 QUICK_ACTIVITY_TIMEOUT_SEC = 10
+_X_POST_URL_RE = re.compile(
+    r"^https://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/(?:i/web|[^/\s]+)/status/(\d+)(?:[/?#][^\s]*)?\Z",
+    re.IGNORECASE,
+)
+_HTTPS_URL_RE = re.compile(r"^https://[^\s/]+(?:/[^\s]*)?\Z", re.IGNORECASE)
 
 # --- Reply plan (issue #5) ---
 # Patch id guarding the plan step. Review workflows started before the step
@@ -234,6 +239,9 @@ class ReviewWorkflow:
         self.skipped = False
         self.posted_url: Optional[str] = None
         self.reply_post_id: Optional[str] = None
+        # Target post's thread conversation_id from approve's re-fetch (for
+        # target posts that are themselves replies in an X thread).
+        self._target_conversation_id: Optional[str] = None
         self.skip_reason: Optional[str] = None
         self.client_request_id: Optional[str] = None
         # R4-NN5: Store workflow metadata for get_card query
@@ -1388,6 +1396,7 @@ class ReviewWorkflow:
             result_type=Optional[PostLookup] if self._text_free else Optional[Post],
         )
         if post is not None:
+            self._target_conversation_id = post.conversation_id
             return True
         workflow.logger.warning(f"Target post {self.input.post_id} not found on re-fetch (404); removing its text")
         await self._remove_target_post_text()
@@ -1479,6 +1488,9 @@ class ReviewWorkflow:
             raise _rejection(
                 "Cannot approve while another approval is in progress. Retry after it completes.", BUSY_ERROR
             )
+
+        if posted_url and (not isinstance(posted_url, str) or not _HTTPS_URL_RE.match(posted_url)):
+            raise _rejection("Invalid posted URL: must be an https:// URL", INVALID_REQUEST_ERROR)
 
         # issue #15 review: the founder approves the draft they saw (ADR-0004),
         # and a post_anyway acknowledges that draft's gate result. If either
@@ -1638,11 +1650,18 @@ class ReviewWorkflow:
                 f"Reply post {reply_post_id} not found (deleted or 404)", non_retryable=True
             )
         
-        # Verify it's a reply to our target post
-        # For real X API, check in_reply_to_user_id or conversation_id
-        # For fake client, check conversation_id matches
+        # Verify it's a reply to our target post.
+        # On real X API v2, every reply in a thread shares the root post's
+        # conversation_id, so if the target post was itself a reply, the
+        # founder's reply carries the target post's conversation_id rather than
+        # target_id.
         target_id = self.input.post_id if self._text_free else self.evidence.post_id
-        if reply_post.conversation_id != target_id:
+        expected_conversation_ids = {target_id}
+        if self._target_conversation_id:
+            expected_conversation_ids.add(self._target_conversation_id)
+        elif self.input.post and self.input.post.conversation_id:
+            expected_conversation_ids.add(self.input.post.conversation_id)
+        if reply_post.conversation_id not in expected_conversation_ids:
             raise ApplicationError(
                 f"Post {reply_post_id} (conversation_id={reply_post.conversation_id}) "
                 f"is not a reply to target post {target_id}",
@@ -1678,9 +1697,8 @@ class ReviewWorkflow:
         if self.status != "approved":
             raise _rejection(f"Cannot confirm in status {self.status}", INVALID_STATE_ERROR)
 
-        # Validate URL format
-        match = re.search(r'/status/(\d+)', reply_url)
-        if not match:
+        # Validate URL format (must be an https:// x.com or twitter.com status URL)
+        if not isinstance(reply_url, str) or not _X_POST_URL_RE.match(reply_url):
             raise _rejection(f"Invalid X post URL: {reply_url}", INVALID_REQUEST_ERROR)
     
     @workflow.update

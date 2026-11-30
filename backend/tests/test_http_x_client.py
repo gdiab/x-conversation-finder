@@ -60,7 +60,7 @@ async def test_search_recent_success():
     
     with patch("httpx.AsyncClient") as mock_client_class:
         mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
+        mock_client_class.return_value = mock_client
         
         mock_response_obj = Mock()
         mock_response_obj.raise_for_status.return_value = None
@@ -117,7 +117,7 @@ async def test_search_recent_with_since_id():
     
     with patch("httpx.AsyncClient") as mock_client_class:
         mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
+        mock_client_class.return_value = mock_client
         
         mock_response_obj = Mock()
         mock_response_obj.raise_for_status.return_value = None
@@ -153,7 +153,7 @@ async def test_search_recent_no_results():
     
     with patch("httpx.AsyncClient") as mock_client_class:
         mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
+        mock_client_class.return_value = mock_client
         
         mock_response_obj = Mock()
         mock_response_obj.raise_for_status.return_value = None
@@ -204,7 +204,7 @@ async def test_lookup_post_success():
     
     with patch("httpx.AsyncClient") as mock_client_class:
         mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
+        mock_client_class.return_value = mock_client
         
         mock_response_obj = Mock()
         mock_response_obj.raise_for_status.return_value = None
@@ -226,7 +226,7 @@ async def test_lookup_post_not_found():
     
     with patch("httpx.AsyncClient") as mock_client_class:
         mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
+        mock_client_class.return_value = mock_client
         
         # Mock 404 response naming the post as not found (issue #9)
         mock_response_obj = Mock()
@@ -255,7 +255,7 @@ async def test_lookup_post_bare_404_raises(body):
     client = HttpXClient("test_bearer_token_123")
     with patch("httpx.AsyncClient") as mock_client_class:
         mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
+        mock_client_class.return_value = mock_client
         mock_response_obj = Mock()
         mock_response_obj.status_code = 404
         if isinstance(body, Exception):
@@ -276,7 +276,7 @@ async def test_lookup_post_api_error():
     
     with patch("httpx.AsyncClient") as mock_client_class:
         mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
+        mock_client_class.return_value = mock_client
         
         # Mock 401 unauthorized response
         mock_response_obj = Mock()
@@ -357,7 +357,7 @@ async def test_search_recent_tracks_newest_id():
     
     with patch("httpx.AsyncClient") as mock_client_class:
         mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
+        mock_client_class.return_value = mock_client
         
         mock_response_obj = Mock()
         mock_response_obj.raise_for_status.return_value = None
@@ -374,7 +374,7 @@ async def test_search_recent_tracks_newest_id():
 
 def _mock_lookup_response(mock_client_class, body):
     mock_client = AsyncMock()
-    mock_client_class.return_value.__aenter__.return_value = mock_client
+    mock_client_class.return_value = mock_client
     mock_response_obj = Mock()
     mock_response_obj.raise_for_status.return_value = None
     mock_response_obj.json.return_value = body
@@ -470,3 +470,117 @@ async def test_lookup_post_other_bodies_without_data_raise(body):
         with pytest.raises(ApplicationError) as excinfo:
             await client.lookup_post("1234567890")
     assert excinfo.value.type == "LookupReturnedNoPost"
+
+
+@pytest.mark.asyncio
+async def test_http_x_client_reuses_shared_async_client_and_closes():
+    """HttpXClient lazily creates one httpx.AsyncClient, reuses it across calls, and closes it via aclose()."""
+    client = HttpXClient("test_bearer_token_123")
+
+    with patch("httpx.AsyncClient") as mock_client_class:
+        mock_http = AsyncMock()
+        mock_http.is_closed = False
+        mock_client_class.return_value = mock_http
+
+        search_resp = Mock()
+        search_resp.raise_for_status.return_value = None
+        search_resp.json.return_value = {"meta": {"result_count": 0}}
+
+        lookup_resp = Mock()
+        lookup_resp.raise_for_status.return_value = None
+        lookup_resp.json.return_value = {
+            "data": {"id": "12345", "text": "Hi", "author_id": "a1"},
+            "includes": {"users": [{"id": "a1", "username": "alice", "name": "Alice"}]},
+        }
+        mock_http.get.side_effect = [search_resp, lookup_resp]
+
+        await client.search_recent("test")
+        post = await client.lookup_post("12345")
+
+        assert post is not None and post.id == "12345"
+        assert mock_client_class.call_count == 1
+        assert mock_http.get.call_count == 2
+
+        await client.aclose()
+        mock_http.aclose.assert_awaited_once()
+        assert client._client is None
+
+
+@pytest.mark.asyncio
+async def test_http_x_client_injected_client_not_closed_by_aclose():
+    """An externally injected httpx.AsyncClient is reused and left open by aclose()."""
+    injected = AsyncMock(spec=httpx.AsyncClient)
+    injected.is_closed = False
+    resp = Mock()
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = {"meta": {"result_count": 0}}
+    injected.get.return_value = resp
+
+    client = HttpXClient("test_bearer_token_123", client=injected)
+    await client.search_recent("test")
+    await client.aclose()
+
+    injected.get.assert_awaited_once()
+    injected.aclose.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_post_id",
+    [
+        "",
+        "..",
+        "../users/me",
+        "123/../456",
+        "123/liking_users",
+        "123?expansions=author_id",
+        "123#fragment",
+        "123 456",
+        "123\n456",
+    ],
+)
+async def test_lookup_post_rejects_invalid_post_id(bad_post_id):
+    """lookup_post rejects path-traversal and malformed post_id values before sending any HTTP request."""
+    client = HttpXClient("test_bearer_token_123")
+    with patch("httpx.AsyncClient") as mock_client_class:
+        with pytest.raises(ValueError, match="Invalid post_id"):
+            await client.lookup_post(bad_post_id)
+        mock_client_class.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_worker_closes_x_client_on_shutdown(monkeypatch):
+    """backend.worker.main() closes HttpXClient on shutdown via aclose()."""
+    from types import SimpleNamespace
+    import backend.worker as worker_mod
+
+    fake_settings = SimpleNamespace(
+        x_client_adapter="real",
+        x_bearer_token="test_token",
+        e2e_x_fixtures_path="",
+        reply_agent_adapter="fake",
+        openai_api_key="",
+        draft_mode="assembled",
+        temporal_host="localhost:7233",
+        temporal_namespace="default",
+    )
+    closed = []
+
+    class TrackingHttpXClient(HttpXClient):
+        async def aclose(self) -> None:
+            closed.append(True)
+            await super().aclose()
+
+    fake_worker = Mock()
+    fake_worker.run = AsyncMock(side_effect=RuntimeError("shutdown"))
+
+    monkeypatch.setattr(worker_mod, "get_settings", lambda: fake_settings)
+    monkeypatch.setattr(worker_mod, "HttpXClient", TrackingHttpXClient)
+    monkeypatch.setattr(worker_mod.Client, "connect", AsyncMock(return_value=Mock()))
+    monkeypatch.setattr(worker_mod, "prepare_database", lambda: 0)
+    monkeypatch.setattr(worker_mod, "Worker", lambda *a, **kw: fake_worker)
+
+    with pytest.raises(RuntimeError, match="shutdown"):
+        await worker_mod.main()
+
+    assert closed == [True]

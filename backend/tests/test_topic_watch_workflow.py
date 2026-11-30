@@ -462,3 +462,90 @@ async def test_second_watch_skips_post_another_watch_already_reviews(make_topic_
             ]
             assert started, "the second watch should have hit an existing Review"
             assert failed_tasks == []
+
+
+@pytest.mark.asyncio
+async def test_topic_watch_pauses_on_budget_exceeded_and_retries_next_poll(make_topic_watch_input):
+    """TopicWatch survives daily BudgetExceeded, sleeps its poll interval, and retries on the next iteration."""
+    from temporalio import activity
+    from temporalio.worker import Replayer
+    from backend.activities.x_activities import SearchRecentInput, SearchRecentOutput
+    from backend.budget import BudgetExceeded
+    from backend.workflows.topic_watch import TopicWatchConfig
+
+    attempts = []
+
+    @activity.defn(name="search_recent")
+    async def budget_then_ok(input: SearchRecentInput) -> SearchRecentOutput:
+        attempts.append(input.idempotency_key)
+        if len(attempts) == 1:
+            raise BudgetExceeded("Would exceed daily read cap: 110 > 100")
+        return SearchRecentOutput(posts=[], newest_id="5001", cost_usd=0.0)
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with Worker(
+            env.client,
+            task_queue="test-budget-pause",
+            workflows=[TopicWatchWorkflow],
+            activities=[budget_then_ok],
+        ):
+            handle = await env.client.start_workflow(
+                TopicWatchWorkflow.run,
+                make_topic_watch_input(
+                    config=TopicWatchConfig(
+                        poll_interval_hours=1,
+                        activity_timeout_medium_sec=10,
+                        activity_max_attempts=2,
+                    ),
+                ),
+                id="watch:test:budget_pause",
+                task_queue="test-budget-pause",
+            )
+
+            # First iteration hits BudgetExceeded immediately, then sleeps 1h.
+            await env.sleep(timedelta(minutes=10))
+            assert len(attempts) == 1
+
+            # Next poll runs after the 1h sleep and succeeds.
+            await env.sleep(timedelta(hours=1))
+            assert len(attempts) >= 2
+
+            await handle.signal("stop")
+            assert await handle.result() == "stopped"
+
+            # Verify recorded history with the pause patch replays deterministically.
+            history = await handle.fetch_history()
+            await Replayer(workflows=[TopicWatchWorkflow]).replay_workflow(history)
+
+
+@pytest.mark.asyncio
+async def test_topic_watch_still_fails_on_non_budget_fatal_error(make_topic_watch_input):
+    """Non-budget fatal errors (like InvalidPollInterval) must still fail TopicWatch."""
+    from temporalio import activity
+    from temporalio.client import WorkflowFailureError
+    from temporalio.exceptions import ApplicationError
+    from backend.activities.x_activities import SearchRecentInput, SearchRecentOutput
+
+    @activity.defn(name="search_recent")
+    async def invalid_poll(input: SearchRecentInput) -> SearchRecentOutput:
+        raise ApplicationError(
+            "HTTP X adapter requires poll interval >= 1h",
+            type="InvalidPollInterval",
+            non_retryable=True,
+        )
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with Worker(
+            env.client,
+            task_queue="test-fatal-error",
+            workflows=[TopicWatchWorkflow],
+            activities=[invalid_poll],
+        ):
+            handle = await env.client.start_workflow(
+                TopicWatchWorkflow.run,
+                make_topic_watch_input(),
+                id="watch:test:fatal_error",
+                task_queue="test-fatal-error",
+            )
+            with pytest.raises(WorkflowFailureError):
+                await handle.result()

@@ -4,6 +4,8 @@ HTTP-based X API v2 client.
 Implements XClientPort using real X API v2 bearer token authentication.
 """
 
+import re
+from urllib.parse import quote
 import httpx
 from typing import Optional
 from datetime import datetime, timezone, timedelta
@@ -11,6 +13,8 @@ from temporalio.exceptions import ApplicationError
 
 from backend.ports import SearchResult, XClientPort
 from backend.models import Post, Author
+
+_VALID_POST_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # Issue #9: X API v2 problem types meaning the post is gone or no longer
 # visible to us (deleted, or its author went protected); the removal duty
@@ -38,12 +42,13 @@ def _post_is_gone(body: dict, post_id: str) -> bool:
 class HttpXClient(XClientPort):
     """Real X API v2 client using bearer token authentication."""
     
-    def __init__(self, bearer_token: str):
+    def __init__(self, bearer_token: str, client: Optional[httpx.AsyncClient] = None):
         """
         Initialize HTTP X client.
         
         Args:
             bearer_token: X API bearer token
+            client: Optional pre-configured httpx.AsyncClient to reuse
         
         Raises:
             ValueError: If bearer_token is empty
@@ -53,6 +58,22 @@ class HttpXClient(XClientPort):
         
         self.bearer_token = bearer_token.strip()
         self.base_url = "https://api.twitter.com/2"
+        self._client: Optional[httpx.AsyncClient] = client
+        self._owns_client: bool = client is None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        """Lazily create and reuse a shared httpx.AsyncClient instance."""
+        if self._client is None or getattr(self._client, "is_closed", False) is True:
+            self._client = httpx.AsyncClient()
+            self._owns_client = True
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the shared httpx.AsyncClient if owned by this adapter."""
+        if self._client is not None and self._owns_client:
+            client = self._client
+            self._client = None
+            await client.aclose()
         
     def _get_headers(self) -> dict:
         """Get authorization headers for X API requests."""
@@ -101,32 +122,32 @@ class HttpXClient(XClientPort):
         if since_id:
             params["since_id"] = since_id
         
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.get(
-                    f"{self.base_url}/tweets/search/recent",
-                    headers=self._get_headers(),
-                    params=params,
-                    timeout=30.0,
+        client = self._get_client()
+        try:
+            response = await client.get(
+                f"{self.base_url}/tweets/search/recent",
+                headers=self._get_headers(),
+                params=params,
+                timeout=30.0,
+            )
+            response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            # R4-SF4: Handle 429 rate limit with typed ApplicationError
+            if e.response.status_code == 429:
+                retry_after_str = e.response.headers.get("Retry-After", "60")
+                try:
+                    retry_after_seconds = int(retry_after_str)
+                except ValueError:
+                    retry_after_seconds = 60
+                
+                raise ApplicationError(
+                    f"X API rate limited. Retry after {retry_after_seconds} seconds",
+                    type="RateLimitError",
+                    non_retryable=False,
+                    next_retry_delay=timedelta(seconds=retry_after_seconds),
                 )
-                response.raise_for_status()
-            except httpx.HTTPStatusError as e:
-                # R4-SF4: Handle 429 rate limit with typed ApplicationError
-                if e.response.status_code == 429:
-                    retry_after_str = e.response.headers.get("Retry-After", "60")
-                    try:
-                        retry_after_seconds = int(retry_after_str)
-                    except ValueError:
-                        retry_after_seconds = 60
-                    
-                    raise ApplicationError(
-                        f"X API rate limited. Retry after {retry_after_seconds} seconds",
-                        type="RateLimitError",
-                        non_retryable=False,
-                        next_retry_delay=timedelta(seconds=retry_after_seconds),
-                    )
-                raise
-            data = response.json()
+            raise
+        data = response.json()
         
         posts = []
         newest_id = None
@@ -200,52 +221,56 @@ class HttpXClient(XClientPort):
             httpx.HTTPError: On other API errors, including a 404 that does
                 not name this post
         """
+        if not isinstance(post_id, str) or not _VALID_POST_ID_RE.fullmatch(post_id):
+            raise ValueError(f"Invalid post_id: {post_id!r}")
+        safe_post_id = quote(post_id, safe="")
+
         params = {
             "tweet.fields": "created_at,conversation_id,in_reply_to_user_id,reply_settings,public_metrics",
             "expansions": "author_id",
             "user.fields": "name,username,verified,public_metrics",
         }
         
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.get(
-                    f"{self.base_url}/tweets/{post_id}",
-                    headers=self._get_headers(),
-                    params=params,
-                    timeout=30.0,
-                )
-                response.raise_for_status()
-            except httpx.HTTPStatusError as e:
-                if e.response.status_code == 404:
-                    # Issue #9: None removes the post text, so a 404 counts
-                    # only when its body names this post as gone (X answers a
-                    # deleted post with a problem body). Any other 404 fails
-                    # the lookup as the HTTP error it is (issue #8 releases the
-                    # read for a refused request).
-                    try:
-                        body = e.response.json()
-                    except Exception:
-                        body = None
-                    if isinstance(body, dict) and _post_is_gone(body, post_id):
-                        return None
-                    raise
-                # R4-SF4: Handle 429 rate limit with typed ApplicationError
-                if e.response.status_code == 429:
-                    retry_after_str = e.response.headers.get("Retry-After", "60")
-                    try:
-                        retry_after_seconds = int(retry_after_str)
-                    except ValueError:
-                        retry_after_seconds = 60
-                    
-                    raise ApplicationError(
-                        f"X API rate limited. Retry after {retry_after_seconds} seconds",
-                        type="RateLimitError",
-                        non_retryable=False,
-                        next_retry_delay=timedelta(seconds=retry_after_seconds),
-                    )
+        client = self._get_client()
+        try:
+            response = await client.get(
+                f"{self.base_url}/tweets/{safe_post_id}",
+                headers=self._get_headers(),
+                params=params,
+                timeout=30.0,
+            )
+            response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                # Issue #9: None removes the post text, so a 404 counts
+                # only when its body names this post as gone (X answers a
+                # deleted post with a problem body). Any other 404 fails
+                # the lookup as the HTTP error it is (issue #8 releases the
+                # read for a refused request).
+                try:
+                    body = e.response.json()
+                except Exception:
+                    body = None
+                if isinstance(body, dict) and _post_is_gone(body, post_id):
+                    return None
                 raise
-            
-            data = response.json()
+            # R4-SF4: Handle 429 rate limit with typed ApplicationError
+            if e.response.status_code == 429:
+                retry_after_str = e.response.headers.get("Retry-After", "60")
+                try:
+                    retry_after_seconds = int(retry_after_str)
+                except ValueError:
+                    retry_after_seconds = 60
+                
+                raise ApplicationError(
+                    f"X API rate limited. Retry after {retry_after_seconds} seconds",
+                    type="RateLimitError",
+                    non_retryable=False,
+                    next_retry_delay=timedelta(seconds=retry_after_seconds),
+                )
+            raise
+        
+        data = response.json()
         
         if "data" not in data:
             # Issue #9: None means "the post is gone" and makes the target

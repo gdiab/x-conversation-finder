@@ -829,3 +829,178 @@ async def test_review_workflow_confirm_posted_with_post_1005(x_activities, reply
             )
             
             # Should work without error - fake client maps post 10005 to conversation 1005
+
+
+@pytest.mark.asyncio
+async def test_review_workflow_url_validation_on_approve_and_confirm(make_review_input, x_activities, reply_activities):
+    """Approve rejects non-https posted_url; confirm_posted enforces https:// on x.com or twitter.com."""
+    from temporalio.client import WorkflowUpdateFailedError
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with Worker(
+            env.client,
+            task_queue="test",
+            workflows=[ReviewWorkflow],
+            activities=[
+                x_activities.search_recent,
+                x_activities.lookup_post,
+                x_activities.check_followup,
+                reply_activities.research_post,
+                reply_activities.plan_reply,
+                reply_activities.draft_reply,
+                claim_gate,
+                store_card,
+                update_card,
+            ],
+        ):
+            review_input = make_review_input()
+            workflow_id = f"review:test:{review_input.post_id}_url_validation"
+            handle = await env.client.start_workflow(
+                ReviewWorkflow.run,
+                review_input,
+                id=workflow_id,
+                task_queue="test",
+            )
+            await wait_for_card_ready(handle)
+
+            # Reject dangerous / non-https posted_url on approve
+            for bad_posted_url in (
+                "javascript:alert(1)",
+                "http://x.com/test/status/999",
+                "data:text/html,hi",
+                "not-a-url",
+            ):
+                with pytest.raises(WorkflowUpdateFailedError) as exc_info:
+                    await handle.execute_update(
+                        "approve",
+                        args=[bad_posted_url, str(uuid.uuid4()), False],
+                    )
+                assert exc_info.value.cause.type == "InvalidRequest"
+
+            # Empty posted_url is still allowed
+            await handle.execute_update("approve", args=["", str(uuid.uuid4()), False])
+            await env.sleep(1)
+
+            # Reject non-X domains, non-https, and javascript: URLs on confirm_posted
+            for bad_reply_url in (
+                "javascript:/status/9999",
+                "https://evil.com/founder/status/9999",
+                "https://x.com.evil.com/founder/status/9999",
+                "http://x.com/founder/status/9999",
+                "https://x.com/founder/status/9999extra",
+            ):
+                with pytest.raises(WorkflowUpdateFailedError) as exc_info:
+                    await handle.execute_update(
+                        "confirm_posted",
+                        args=[bad_reply_url, str(uuid.uuid4())],
+                    )
+                assert exc_info.value.cause.type == "InvalidRequest"
+
+            # Valid twitter.com / mobile.x.com status URL with query string succeeds
+            reply_msg = await handle.execute_update(
+                "confirm_posted",
+                args=["https://mobile.twitter.com/founder/status/9999?s=20", str(uuid.uuid4())],
+            )
+            assert "Confirmed reply 9999" in reply_msg
+
+
+@pytest.mark.asyncio
+async def test_confirm_posted_accepts_reply_to_threaded_target_post(make_review_input, reply_activities):
+    """When the target post is itself a reply in a thread, confirm_posted accepts a reply sharing the root conversation_id."""
+    from dataclasses import replace
+    from temporalio.client import WorkflowUpdateFailedError
+    from backend.models import Author, Post
+
+    class ThreadedXClient(FakeXClient):
+        def __init__(self, target_post: Post):
+            super().__init__()
+            self._target = target_post
+
+        async def lookup_post(self, post_id: str):
+            if post_id == self._target.id:
+                return self._target
+            if post_id == "3000":
+                return Post(
+                    id="3000",
+                    text="Founder reply in thread",
+                    author=Author(id="founder", username="founder", name="Founder", followers_count=100),
+                    created_at="2026-11-29T00:00:00Z",
+                    like_count=0,
+                    reply_count=0,
+                    repost_count=0,
+                    quote_count=0,
+                    conversation_id="1000",  # root tweet of thread, != target.id ("2000")
+                )
+            if post_id == "4000":
+                return Post(
+                    id="4000",
+                    text="Unrelated thread reply",
+                    author=Author(id="founder", username="founder", name="Founder", followers_count=100),
+                    created_at="2026-11-29T00:00:00Z",
+                    like_count=0,
+                    reply_count=0,
+                    repost_count=0,
+                    quote_count=0,
+                    conversation_id="8888",
+                )
+            return None
+
+    target = Post(
+        id="2000",
+        text="Struggling with distributed systems reliability. How do you folks handle eventual consistency?",
+        author=Author(id="author_2000", username="alice_dev", name="Alice Dev", followers_count=5000),
+        created_at="2026-11-29T00:00:00Z",
+        like_count=15,
+        reply_count=3,
+        repost_count=2,
+        quote_count=0,
+        conversation_id="1000",  # target itself is a reply in thread 1000
+    )
+    x_acts = XActivities(ThreadedXClient(target))
+    review_input = make_review_input(post=target)
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with Worker(
+            env.client,
+            task_queue="test",
+            workflows=[ReviewWorkflow],
+            activities=[
+                x_acts.search_recent,
+                x_acts.lookup_post,
+                x_acts.check_followup,
+                reply_activities.research_post,
+                reply_activities.plan_reply,
+                reply_activities.draft_reply,
+                claim_gate,
+                store_card,
+                update_card,
+            ],
+        ):
+            handle = await env.client.start_workflow(
+                ReviewWorkflow.run,
+                review_input,
+                id="review:test:threaded_target_2000",
+                task_queue="test",
+            )
+            await wait_for_card_ready(handle)
+
+            await handle.execute_update(
+                "approve",
+                args=["https://x.com/founder/status/3000", str(uuid.uuid4()), False],
+            )
+            await env.sleep(1)
+
+            # Unrelated thread is still rejected
+            with pytest.raises(WorkflowUpdateFailedError) as exc_info:
+                await handle.execute_update(
+                    "confirm_posted",
+                    args=["https://x.com/founder/status/4000", str(uuid.uuid4())],
+                )
+            assert "is not a reply to target post" in str(exc_info.value.cause)
+
+            # Reply sharing root conversation_id="1000" is accepted
+            msg = await handle.execute_update(
+                "confirm_posted",
+                args=["https://x.com/founder/status/3000", str(uuid.uuid4())],
+            )
+            assert msg == "Confirmed reply 3000"
