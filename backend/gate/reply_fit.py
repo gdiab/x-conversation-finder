@@ -98,12 +98,25 @@ def _in_at_word_boundaries(fragment: str, text: str) -> bool:
 _QUOTE_MARKUP_RE = re.compile(r"[*`]+")
 
 
-def _quote_form(text: str) -> str:
+def quote_form(text: str) -> str:
+    """Normalize text for word-for-word quote comparison.
+
+    Callers checking multiple quotes against the same page text can call this
+    once and pass the result via quote_in_text(..., normalized_text=...).
+    """
     text = html.unescape(unicodedata.normalize("NFKC", text)).translate(_QUOTE_MAP)
     return _collapse_spaces(_QUOTE_MARKUP_RE.sub("", text))
 
 
-def quote_in_text(quote: Optional[str], text: str) -> bool:
+_quote_form = quote_form
+
+
+def quote_in_text(
+    quote: Optional[str],
+    text: str = "",
+    *,
+    normalized_text: Optional[str] = None,
+) -> bool:
     """Whether a quote appears word for word in a text (issue #42: a brief
     suggestion's quote of the product page).
 
@@ -116,10 +129,13 @@ def quote_in_text(quote: Optional[str], text: str) -> bool:
     """
     if not isinstance(quote, str):
         return False
-    candidate = _quote_form(quote).strip()
+    candidate = quote_form(quote).strip()
     if len(candidate) > 2 and _WRAPPING_QUOTES.get(candidate[0]) == candidate[-1]:
         candidate = candidate[1:-1].strip()
-    return bool(candidate) and _in_at_word_boundaries(candidate, _quote_form(text))
+    if not candidate:
+        return False
+    haystack = normalized_text if normalized_text is not None else quote_form(text)
+    return _in_at_word_boundaries(candidate, haystack)
 
 
 def check_span(span: Optional[str], post_text: str) -> str:

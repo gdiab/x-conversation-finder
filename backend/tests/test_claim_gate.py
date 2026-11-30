@@ -129,6 +129,34 @@ async def test_has_unresolved_referent():
     assert not has_unresolved_referent("The platform handles all cases.")
 
 
+@pytest.mark.parametrize(
+    "sentence, flagged",
+    [
+        # Each marker is stripped at most once, in the fixed list order
+        # (and, also, but, so, however, plus, then, ...). A marker that comes
+        # after an earlier-listed one in the sentence is not stripped again,
+        # so the referent behind it is not reached and the sentence passes.
+        ("But also it saves time.", False),
+        ("So also this works.", False),
+        ("Yet still, it ships.", False),
+        ("Plus also these run offline.", False),
+        ("and and it works", False),
+        # Markers in list order are all stripped, so the referent is reached.
+        ("Also but it saves time.", True),
+        ("And also, this works.", True),
+        ("But so these run offline.", True),
+        ("Still yet it ships.", True),
+        # One marker before a referent is stripped.
+        ("But it works.", True),
+        ("So, this works.", True),
+    ],
+)
+def test_discourse_markers_are_stripped_once_each_in_list_order(sentence, flagged):
+    """Pins main's multi-marker behavior (PR #55 review): the gate must not
+    change which drafts pass while the code around it is tidied."""
+    assert has_unresolved_referent(sentence) is flagged
+
+
 @pytest.mark.asyncio
 async def test_qa_r12_unresolved_referent_enhanced():
     """
@@ -1477,3 +1505,12 @@ async def test_r14_s4_title_abbreviations_never_split():
     text2 = "Use e.g. Postgres or MySQL."
     sentences2 = split_into_sentences(text2)
     assert len(sentences2) == 1
+
+
+def test_normalize_text_converts_curly_double_and_single_quotes_to_ascii():
+    from backend.gate.sentence_split import normalize_text
+
+    assert normalize_text("\u201cHello\u201d") == '"hello"'
+    assert normalize_text("\u2018It\u2019s ready\u2019") == "'it's ready'"
+    assert normalize_text("Acme\u2019s \u201csmart\u201d relay") == "acme's \"smart\" relay"
+    assert normalize_text("It\u2019s \u201cfast\u201d") == normalize_text("It's \"fast\"")
