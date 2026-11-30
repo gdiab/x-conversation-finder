@@ -23,7 +23,7 @@ e2e_start_stack
 echo "=== E2E Flow Execution ==="
 echo ""
 
-ACCOUNT=e2e-full-test
+ACCOUNT=e2e_full_test
 # As in e2e-test.sh: post 1001, founder reply 9999 (conversation 1001), and a
 # brief that answers the post's question, so the should-we-reply rules keep it
 WORKFLOW_ID="review:$ACCOUNT:1001"
