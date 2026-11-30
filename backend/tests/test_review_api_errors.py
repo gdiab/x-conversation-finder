@@ -462,3 +462,16 @@ async def test_review_with_an_edit_accepted_before_the_card_was_stored_replays()
     fixture, workflow_id = EDIT_BEFORE_STORE_HISTORY
     history = WorkflowHistory.from_json(workflow_id, (FIXTURES / fixture).read_text())
     await Replayer(workflows=[ReviewWorkflow]).replay_workflow(history)
+
+
+@pytest.mark.parametrize("pasted,sent", [
+    # Someone else's handle never reaches the update argument (issue #23)
+    ("  https://x.com/someone_else/status/123?s=20\n", "https://x.com/i/web/status/123"),
+    ("https://mobile.twitter.com/Me/STATUS/123", "https://x.com/i/web/status/123"),
+    # Not an X status URL: sent trimmed, for the validator to reject
+    (" https://x.com/me ", "https://x.com/me"),
+])
+def test_the_confirm_url_is_trimmed_and_sent_without_its_handle(pasted, sent):
+    from backend.api import ConfirmPostedRequest
+
+    assert ConfirmPostedRequest(reply_url=pasted, client_request_id="r").reply_url == sent

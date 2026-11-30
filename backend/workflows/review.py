@@ -22,7 +22,7 @@ from temporalio.exceptions import ActivityError, ApplicationError
 # Constants
 SECONDS_PER_DAY = 86400
 QUICK_ACTIVITY_TIMEOUT_SEC = 10
-_X_POST_URL_RE = re.compile(
+X_POST_URL_RE = re.compile(
     r"^https://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/(?:i/web|[^/\s]+)/status/(\d+)(?:[/?#][^\s]*)?\Z",
     re.IGNORECASE,
 )
@@ -38,7 +38,7 @@ def _reply_post_id_from_url(reply_url: str, validated_path: bool) -> str:
     the patch: the first /status/<id> match, as recorded before (the
     validator then required one, so replays get the same id).
     """
-    match = _X_POST_URL_RE.match(reply_url) if validated_path else re.search(r'/status/(\d+)', reply_url)
+    match = X_POST_URL_RE.match(reply_url) if validated_path else re.search(r'/status/(\d+)', reply_url)
     if match is None:
         raise ApplicationError(f"Invalid X post URL: {reply_url}", non_retryable=True)
     return match.group(1)
@@ -1627,6 +1627,7 @@ class ReviewWorkflow:
         # check
         direct_reply_check = workflow.patched(CONFIRM_DIRECT_REPLY_PATCH_ID)
         reply_post_id = _reply_post_id_from_url(reply_url, validated_path=direct_reply_check)
+        summary_lookup = self._text_free or direct_reply_check
         
         # Lookup the reply post to verify it exists
         reply_post = await workflow.execute_activity(
@@ -1634,13 +1635,16 @@ class ReviewWorkflow:
             LookupPostInput(
                 post_id=reply_post_id,
                 idempotency_key=f"{workflow.info().workflow_id}:confirm:{reply_post_id}",
-                # issue #23: the founder's reply is a post too; only its conversation is needed
-                summary_only=self._text_free,
+                # issue #23: the founder's reply is a post too; only its
+                # conversation is needed. With the patch also in a Review whose
+                # input carries the post: a pasted URL can name someone else's
+                # post, whose text must not enter the history either
+                summary_only=summary_lookup,
                 author_account=self.input.account if direct_reply_check else "",
             ),
             start_to_close_timeout=timedelta(seconds=self.input.config.activity_timeout_short_sec),
             retry_policy=RetryPolicy(maximum_attempts=self.input.config.activity_max_attempts),
-            result_type=Optional[PostLookup] if self._text_free else Optional[Post],
+            result_type=Optional[PostLookup] if summary_lookup else Optional[Post],
         )
         
         if not reply_post:
@@ -1703,15 +1707,15 @@ class ReviewWorkflow:
         
         return f"Confirmed reply {reply_post_id}"
     
-    def _check_direct_reply_by_account(self, reply_post, reply_post_id: str, target_id: str) -> None:
+    def _check_direct_reply_by_account(self, reply_post: PostLookup, reply_post_id: str, target_id: str) -> None:
         """Raise unless reply_post replies to target_id and is the watch account's.
 
         In X API v2 every post in a thread carries the root's conversation_id,
         so only the "replied_to" parent identifies a direct reply. The author
         is checked when the lookup reports one (the real client always does;
-        the fake client only when given a founder handle). A text-free
-        Review gets only the activity's verdict (PostLookup.by_author_account),
-        not the author's handle (issue #23).
+        the fake client only when given a founder handle). The Review gets
+        only the activity's verdict (PostLookup.by_author_account), not the
+        author's handle (issue #23).
         """
         # PostLookup (text-free) has "" for "not a reply"; Post has None
         parent_id = reply_post.replied_to_id or None
@@ -1722,13 +1726,14 @@ class ReviewWorkflow:
                 non_retryable=True,
             )
         account = (self.input.account or "").strip().lstrip("@")
-        if isinstance(reply_post, PostLookup):
-            by_account = reply_post.by_author_account
-        else:
-            # The legacy Review's history already holds whole posts
-            author = (reply_post.author.username if reply_post.author else "").strip().lstrip("@")
-            by_account = author.lower() == account.lower() if author and account else None
-        if by_account is False:
+        if not account:
+            # Nothing to check the author against (a watch started with a
+            # blank account): do not confirm someone else's reply
+            raise ApplicationError(
+                f"Cannot confirm post {reply_post_id}: this watch has no X account to check its author against",
+                non_retryable=True,
+            )
+        if reply_post.by_author_account is False:
             raise ApplicationError(
                 f"Post {reply_post_id} is not a reply to target post {target_id} "
                 f"by this watch's account @{account}",
@@ -1747,7 +1752,7 @@ class ReviewWorkflow:
             raise _rejection(f"Cannot confirm in status {self.status}", INVALID_STATE_ERROR)
 
         # Validate URL format (must be an https:// x.com or twitter.com status URL)
-        if not isinstance(reply_url, str) or not _X_POST_URL_RE.match(reply_url):
+        if not isinstance(reply_url, str) or not X_POST_URL_RE.match(reply_url):
             raise _rejection(f"Invalid X post URL: {reply_url}", INVALID_REQUEST_ERROR)
     
     @workflow.update

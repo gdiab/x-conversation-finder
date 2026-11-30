@@ -1078,6 +1078,36 @@ async def test_control_the_direct_reply_check_without_its_patch_breaks_those_rep
     assert "nondetermin" in f"{type(result.replay_failure).__name__} {result.replay_failure}".lower()
 
 
+@pytest.mark.asyncio
+async def test_a_watch_without_an_account_confirms_no_reply(make_review_input, x_activities, reply_activities):
+    """Nothing to check the reply's author against: the confirm is refused,
+    not waved through."""
+    from temporalio.client import WorkflowUpdateFailedError
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with Worker(
+            env.client,
+            task_queue="test",
+            workflows=[ReviewWorkflow],
+            activities=[
+                x_activities.lookup_post, x_activities.check_followup,
+                reply_activities.research_post, reply_activities.plan_reply, reply_activities.draft_reply,
+                claim_gate, store_card, update_card,
+            ],
+        ):
+            review_input = make_review_input(account="  ")
+            handle = await env.client.start_workflow(
+                ReviewWorkflow.run, review_input, id="review:blank:1001", task_queue="test",
+            )
+            await wait_for_card_ready(handle)
+            await handle.execute_update("approve", args=["https://x.com/test/status/999", str(uuid.uuid4()), False])
+            with pytest.raises(WorkflowUpdateFailedError) as exc_info:
+                await handle.execute_update(
+                    "confirm_posted", args=["https://x.com/test/status/9999", str(uuid.uuid4())]
+                )
+            assert "has no X account" in str(exc_info.value.cause)
+
+
 @pytest.mark.parametrize("url,expected", [
     ("https://x.com/test/status/3000", "3000"),
     ("https://X.COM/Test/STATUS/3000?s=20", "3000"),
@@ -1087,9 +1117,9 @@ async def test_control_the_direct_reply_check_without_its_patch_breaks_those_rep
     ("https://x.com/test/status/3000?ref=/status/9", "3000"),
 ])
 def test_the_patched_reply_id_parse_reads_the_validated_path(url, expected):
-    from backend.workflows.review import _X_POST_URL_RE, _reply_post_id_from_url
+    from backend.workflows.review import X_POST_URL_RE, _reply_post_id_from_url
 
-    assert _X_POST_URL_RE.match(url)
+    assert X_POST_URL_RE.match(url)
     assert _reply_post_id_from_url(url, validated_path=True) == expected
 
 
