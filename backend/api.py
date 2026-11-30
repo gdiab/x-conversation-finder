@@ -37,6 +37,7 @@ from backend.workflows.review import (
     POST_REMOVED_ERROR,
     DRAFT_CHANGED_ERROR,
     NUDGE_REJECTED_ERROR,
+    X_POST_URL_RE,
 )
 from backend.activities.store_activities import (
     POST_TEXT_REMOVED,
@@ -425,6 +426,13 @@ class ApproveRequest(BaseModel):
     draft_text: str
     draft_gate_state: Optional[str]
 
+    @field_validator("posted_url")
+    @classmethod
+    def trim_posted_url(cls, value: str) -> str:
+        # A pasted URL often carries a space or newline; the workflow's
+        # validator accepts only the bare URL
+        return value.strip()
+
 
 class SkipRequest(BaseModel):
     """Request to skip a review."""
@@ -448,6 +456,19 @@ class ConfirmPostedRequest(BaseModel):
     """Request to confirm posted reply."""
     reply_url: str
     client_request_id: str
+
+    @field_validator("reply_url")
+    @classmethod
+    def canonical_reply_url(cls, value: str) -> str:
+        """Trim the pasted URL (a paste often carries a space or newline; the
+        workflow's validator accepts only the bare URL), and send an X status
+        URL as https://x.com/i/web/status/<id>: the URL is an update argument,
+        recorded in the Review's history, and a pasted URL can carry someone
+        else's handle (issue #23). Other values go on unchanged for the
+        validator to reject (a rejected update is not recorded)."""
+        value = value.strip()
+        match = X_POST_URL_RE.match(value)
+        return f"https://x.com/i/web/status/{match.group(1)}" if match else value
 
 
 @app.post("/api/watch/start", response_model=StartWatchResponse)

@@ -22,6 +22,26 @@ from temporalio.exceptions import ActivityError, ApplicationError
 # Constants
 SECONDS_PER_DAY = 86400
 QUICK_ACTIVITY_TIMEOUT_SEC = 10
+X_POST_URL_RE = re.compile(
+    r"^https://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/(?:i/web|[^/\s]+)/status/(\d+)(?:[/?#][^\s]*)?\Z",
+    re.IGNORECASE,
+)
+_HTTPS_URL_RE = re.compile(r"^https://[^\s/]+(?:/[^\s]*)?\Z", re.IGNORECASE)
+
+
+def _reply_post_id_from_url(reply_url: str, validated_path: bool) -> str:
+    """The post id in a confirm_posted URL; raises ApplicationError, which
+    fails just the update, never a workflow task.
+
+    validated_path (the direct-reply patch): the id in the path the
+    validator matched, so /STATUS/123?next=/status/456 is post 123. Without
+    the patch: the first /status/<id> match, as recorded before (the
+    validator then required one, so replays get the same id).
+    """
+    match = X_POST_URL_RE.match(reply_url) if validated_path else re.search(r'/status/(\d+)', reply_url)
+    if match is None:
+        raise ApplicationError(f"Invalid X post URL: {reply_url}", non_retryable=True)
+    return match.group(1)
 
 # --- Reply plan (issue #5) ---
 # Patch id guarding the plan step. Review workflows started before the step
@@ -50,6 +70,13 @@ DECISION_AT_DEADLINE_PATCH_ID = "decision-wins-at-deadline-v1"
 # refusal could not happen there, so no recorded history reaches the new
 # branch; the marker keeps it so (without it the failure stays a failure).
 REMOVAL_BEFORE_DRAFT_PATCH_ID = "removal-skips-research-and-plan-v1"
+# Patch id: confirm_posted accepts only a direct reply to the target post
+# (its X "replied_to" parent is the target) by the watch's account. Before,
+# it compared the reply's conversation_id with the target id, which on X
+# rejects every reply to a target that is itself a reply (a thread shares the
+# root's conversation_id) and would accept any post in a thread whose root
+# is the target. Histories recorded before replay the old comparison.
+CONFIRM_DIRECT_REPLY_PATCH_ID = "confirm-direct-reply-by-account-v1"
 
 # Update rejection types (issue #15). Validators raise ApplicationError with one
 # of these types; backend/api.py maps the type to an HTTP status and a "code"
@@ -1480,6 +1507,9 @@ class ReviewWorkflow:
                 "Cannot approve while another approval is in progress. Retry after it completes.", BUSY_ERROR
             )
 
+        if posted_url and (not isinstance(posted_url, str) or not _HTTPS_URL_RE.match(posted_url)):
+            raise _rejection("Invalid posted URL: must be an https:// URL", INVALID_REQUEST_ERROR)
+
         # issue #15 review: the founder approves the draft they saw (ADR-0004),
         # and a post_anyway acknowledges that draft's gate result. If either
         # changed since (an edit or nudge from elsewhere, a reload that has
@@ -1591,9 +1621,13 @@ class ReviewWorkflow:
     
     async def _run_confirm_posted(self, reply_url: str, client_request_id: str) -> str:
         """Body of the confirm_posted update."""
-        # Parse reply post ID from URL (already validated by validator)
-        match = re.search(r'/status/(\d+)', reply_url)
-        reply_post_id = match.group(1)
+        # Histories recorded before the patch parse the URL and check the
+        # reply's conversation_id as main did; the marker (recorded before the
+        # lookup is scheduled) selects the validated parse and the direct-reply
+        # check
+        direct_reply_check = workflow.patched(CONFIRM_DIRECT_REPLY_PATCH_ID)
+        reply_post_id = _reply_post_id_from_url(reply_url, validated_path=direct_reply_check)
+        summary_lookup = self._text_free or direct_reply_check
         
         # Lookup the reply post to verify it exists
         reply_post = await workflow.execute_activity(
@@ -1601,12 +1635,16 @@ class ReviewWorkflow:
             LookupPostInput(
                 post_id=reply_post_id,
                 idempotency_key=f"{workflow.info().workflow_id}:confirm:{reply_post_id}",
-                # issue #23: the founder's reply is a post too; only its conversation is needed
-                summary_only=self._text_free,
+                # issue #23: the founder's reply is a post too; only its
+                # conversation is needed. With the patch also in a Review whose
+                # input carries the post: a pasted URL can name someone else's
+                # post, whose text must not enter the history either
+                summary_only=summary_lookup,
+                author_account=self.input.account if direct_reply_check else "",
             ),
             start_to_close_timeout=timedelta(seconds=self.input.config.activity_timeout_short_sec),
             retry_policy=RetryPolicy(maximum_attempts=self.input.config.activity_max_attempts),
-            result_type=Optional[PostLookup] if self._text_free else Optional[Post],
+            result_type=Optional[PostLookup] if summary_lookup else Optional[Post],
         )
         
         if not reply_post:
@@ -1639,10 +1677,12 @@ class ReviewWorkflow:
             )
         
         # Verify it's a reply to our target post
-        # For real X API, check in_reply_to_user_id or conversation_id
-        # For fake client, check conversation_id matches
         target_id = self.input.post_id if self._text_free else self.evidence.post_id
-        if reply_post.conversation_id != target_id:
+        if direct_reply_check:
+            self._check_direct_reply_by_account(reply_post, reply_post_id, target_id)
+        elif reply_post.conversation_id != target_id:
+            # The check as recorded before the patch (main 9da2078): replays
+            # of those histories must take the same branch
             raise ApplicationError(
                 f"Post {reply_post_id} (conversation_id={reply_post.conversation_id}) "
                 f"is not a reply to target post {target_id}",
@@ -1667,6 +1707,39 @@ class ReviewWorkflow:
         
         return f"Confirmed reply {reply_post_id}"
     
+    def _check_direct_reply_by_account(self, reply_post: PostLookup, reply_post_id: str, target_id: str) -> None:
+        """Raise unless reply_post replies to target_id and is the watch account's.
+
+        In X API v2 every post in a thread carries the root's conversation_id,
+        so only the "replied_to" parent identifies a direct reply. The author
+        is checked when the lookup reports one (the real client always does;
+        the fake client only when given a founder handle). The Review gets
+        only the activity's verdict (PostLookup.by_author_account), not the
+        author's handle (issue #23).
+        """
+        # PostLookup (text-free) has "" for "not a reply"; Post has None
+        parent_id = reply_post.replied_to_id or None
+        if parent_id != target_id:
+            raise ApplicationError(
+                f"Post {reply_post_id} is not a reply to target post {target_id} "
+                f"(it replies to {f'post {parent_id}' if parent_id else 'no post'})",
+                non_retryable=True,
+            )
+        account = (self.input.account or "").strip().lstrip("@")
+        if not account:
+            # Nothing to check the author against (a watch started with a
+            # blank account): do not confirm someone else's reply
+            raise ApplicationError(
+                f"Cannot confirm post {reply_post_id}: this watch has no X account to check its author against",
+                non_retryable=True,
+            )
+        if reply_post.by_author_account is False:
+            raise ApplicationError(
+                f"Post {reply_post_id} is not a reply to target post {target_id} "
+                f"by this watch's account @{account}",
+                non_retryable=True,
+            )
+
     @confirm_posted.validator
     def validate_confirm_posted(self, reply_url: str, client_request_id: str) -> None:
         """Validator for confirm_posted Update - checks state and URL format. S-4: Fix .value reference."""
@@ -1678,9 +1751,8 @@ class ReviewWorkflow:
         if self.status != "approved":
             raise _rejection(f"Cannot confirm in status {self.status}", INVALID_STATE_ERROR)
 
-        # Validate URL format
-        match = re.search(r'/status/(\d+)', reply_url)
-        if not match:
+        # Validate URL format (must be an https:// x.com or twitter.com status URL)
+        if not isinstance(reply_url, str) or not X_POST_URL_RE.match(reply_url):
             raise _rejection(f"Invalid X post URL: {reply_url}", INVALID_REQUEST_ERROR)
     
     @workflow.update
