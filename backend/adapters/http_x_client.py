@@ -25,6 +25,24 @@ POST_GONE_PROBLEM_TYPES = (
 )
 
 
+# referenced_tweets names the post a reply answers (type "replied_to"),
+# which confirm_posted and check_followup need: in X API v2 every post in a
+# thread carries the root's conversation_id, so that alone cannot tell a
+# direct reply from any other post in the thread.
+_TWEET_FIELDS = "created_at,conversation_id,in_reply_to_user_id,referenced_tweets,reply_settings,public_metrics"
+
+
+def _replied_to_id(tweet: dict) -> Optional[str]:
+    """The id of the post this tweet replies to, from referenced_tweets."""
+    refs = tweet.get("referenced_tweets")
+    if not isinstance(refs, list):
+        return None
+    for ref in refs:
+        if isinstance(ref, dict) and ref.get("type") == "replied_to" and isinstance(ref.get("id"), str):
+            return ref["id"]
+    return None
+
+
 def _post_is_gone(body: dict, post_id: str) -> bool:
     """True when a lookup body without data carries a post-gone error for this post."""
     errors = body.get("errors")
@@ -114,7 +132,7 @@ class HttpXClient(XClientPort):
         params = {
             "query": query,
             "max_results": clamped_max,
-            "tweet.fields": "created_at,conversation_id,in_reply_to_user_id,reply_settings,public_metrics",
+            "tweet.fields": _TWEET_FIELDS,
             "expansions": "author_id",
             "user.fields": "name,username,verified,public_metrics",
         }
@@ -190,6 +208,7 @@ class HttpXClient(XClientPort):
                 in_reply_to_user_id=tweet.get("in_reply_to_user_id"),
                 reply_settings=tweet.get("reply_settings", "everyone"),
                 url=f"https://x.com/{author.username}/status/{tweet['id']}",
+                replied_to_id=_replied_to_id(tweet),
             )
             posts.append(post)
             
@@ -226,7 +245,7 @@ class HttpXClient(XClientPort):
         safe_post_id = quote(post_id, safe="")
 
         params = {
-            "tweet.fields": "created_at,conversation_id,in_reply_to_user_id,reply_settings,public_metrics",
+            "tweet.fields": _TWEET_FIELDS,
             "expansions": "author_id",
             "user.fields": "name,username,verified,public_metrics",
         }
@@ -323,4 +342,5 @@ class HttpXClient(XClientPort):
             in_reply_to_user_id=tweet.get("in_reply_to_user_id"),
             reply_settings=tweet.get("reply_settings", "everyone"),
             url=f"https://x.com/{author.username}/status/{tweet['id']}",
+            replied_to_id=_replied_to_id(tweet),
         )

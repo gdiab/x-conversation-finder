@@ -96,6 +96,14 @@ class LookupPostInput:
     idempotency_key: str
     # Issue #23: return a PostLookup (id and conversation only), not the post
     summary_only: bool = False
+    # confirm_posted: the watch's X handle. The PostLookup then reports
+    # whether the post's author is that account (by_author_account), so the
+    # author's handle never enters the workflow's history.
+    author_account: str = ""
+
+
+# check_followup's page size for a thread search (X's recent search maximum)
+FOLLOWUP_THREAD_MAX_RESULTS = 100
 
 
 @dataclass
@@ -111,6 +119,19 @@ class CheckFollowupInput:
     # keying replies by reply_post_id. None keeps legacy/fake-client behavior
     # (and on HttpXClient falls back to the stored card's conversation_id).
     conversation_id: Optional[str] = None
+
+
+def _normalize_handle(handle: str) -> str:
+    return (handle or "").strip().lstrip("@").lower()
+
+
+def _is_by_account(post: Post, account: str) -> Optional[bool]:
+    """Whether post's author is the X account `account` (None: not known)."""
+    account = _normalize_handle(account)
+    author = _normalize_handle(post.author.username if post.author else "")
+    if not account or not author:
+        return None
+    return author == account
 
 
 def _lookup_card_conversation_id(workflow_id: str) -> Optional[str]:
@@ -368,7 +389,14 @@ class XActivities:
             activity.logger.info(f"Post {input.post_id} not found (deleted or 404), cost ${cost_usd:.4f}")
         
         if input.summary_only:
-            return PostLookup(post_id=post.id, conversation_id=post.conversation_id) if post else None
+            if post is None:
+                return None
+            return PostLookup(
+                post_id=post.id,
+                conversation_id=post.conversation_id,
+                replied_to_id=post.replied_to_id or "",
+                by_author_account=_is_by_account(post, input.author_account),
+            )
         return post
     
     @activity.defn(name="check_followup")
@@ -377,8 +405,11 @@ class XActivities:
         Check for replies to a posted reply.
         
         Per S-2: Reserves budget for X API reads.
-        Searches conversation_id:<reply_post_id> to find replies.
-        Returns list of reply posts.
+        Searches the thread of the founder's reply (conversation_id:<root>,
+        newer than the reply) and keeps only the direct replies to it: X
+        gives every post in a thread the root's conversation_id, so the
+        search also returns other people's replies elsewhere in the thread.
+        Returns list of reply posts (or their count, with store_on_card).
         """
         activity.logger.info(
             f"Checking followup for reply {input.reply_post_id} (key: {input.idempotency_key})"
@@ -386,13 +417,26 @@ class XActivities:
         
         info = activity.info()
         settings = get_settings()
-        max_results = self._x_client.billable_max_results(10)
 
         from backend.adapters.http_x_client import HttpXClient
 
         conversation_id = input.conversation_id
         if conversation_id is None and isinstance(self._x_client, HttpXClient):
             conversation_id = await asyncio.to_thread(_lookup_card_conversation_id, info.workflow_id)
+
+        # Search for posts in the conversation thread
+        use_thread_conversation = bool(conversation_id and conversation_id != input.reply_post_id)
+        if use_thread_conversation:
+            query = f"conversation_id:{conversation_id}"
+            since_id = input.reply_post_id if input.reply_post_id.isdigit() else None
+            # The whole thread after the founder's reply comes back, not only
+            # the replies to it, so ask for X's maximum page: in a busy
+            # thread 10 results can be all other people's posts.
+            max_results = self._x_client.billable_max_results(FOLLOWUP_THREAD_MAX_RESULTS)
+        else:
+            query = f"conversation_id:{input.reply_post_id}"
+            since_id = None
+            max_results = self._x_client.billable_max_results(10)
         
         # Reserve budget atomically (S-2: check_followup must reserve)
         try:
@@ -409,15 +453,6 @@ class XActivities:
             activity.logger.error(f"Budget exceeded: {e}")
             raise
         
-        # Search for posts in the conversation thread
-        use_thread_conversation = bool(conversation_id and conversation_id != input.reply_post_id)
-        if use_thread_conversation:
-            query = f"conversation_id:{conversation_id}"
-            since_id = input.reply_post_id if input.reply_post_id.isdigit() else None
-        else:
-            query = f"conversation_id:{input.reply_post_id}"
-            since_id = None
-
         search_kwargs = {"query": query, "max_results": max_results}
         if since_id is not None:
             search_kwargs["since_id"] = since_id
@@ -438,15 +473,10 @@ class XActivities:
                 )
             raise
         
-        posts = result.posts
-        if use_thread_conversation:
-            reply_id_int = int(input.reply_post_id) if input.reply_post_id.isdigit() else None
-            posts = [
-                p for p in posts
-                if p.id != input.reply_post_id
-                and p.id != conversation_id
-                and (reply_id_int is None or not p.id.isdigit() or int(p.id) > reply_id_int)
-            ]
+        # Only the direct replies to the founder's reply are its follow-ups;
+        # the rest of the thread (other people's replies to other posts) is
+        # not stored on the card
+        posts = [p for p in result.posts if p.replied_to_id == input.reply_post_id]
         # R5-B1: Reconcile budget to actual usage (two-way, idempotent);
         # issue #17: to every post X returned, dropped ones included
         actual_reads = result.billable_reads

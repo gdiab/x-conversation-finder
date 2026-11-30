@@ -67,3 +67,10 @@ class PostLookup:
 
     post_id: str = ""
     conversation_id: str = ""
+    # The post this one replies to ("" when it is not a reply). Empty in
+    # results recorded before the field existed.
+    replied_to_id: str = ""
+    # Whether the post's author is LookupPostInput.author_account: None when
+    # no account was asked about or the X client reports no author. The
+    # author's handle itself stays out of the history (issue #23).
+    by_author_account: Optional[bool] = None

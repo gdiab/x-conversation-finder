@@ -28,6 +28,20 @@ _X_POST_URL_RE = re.compile(
 )
 _HTTPS_URL_RE = re.compile(r"^https://[^\s/]+(?:/[^\s]*)?\Z", re.IGNORECASE)
 
+
+def _reply_post_id_from_url(reply_url: str) -> str:
+    """The post id in a confirm_posted URL; never raises in the handler.
+
+    The first /status/<id> match, as recorded before (case-sensitive, so a URL
+    accepted then yields the same id on replay). The validator now accepts
+    any letter case (/STATUS/), so a URL without a lowercase match falls back
+    to a case-insensitive one. A URL with neither fails just the update.
+    """
+    match = re.search(r'/status/(\d+)', reply_url) or re.search(r'/status/(\d+)', reply_url, re.IGNORECASE)
+    if match is None:
+        raise ApplicationError(f"Invalid X post URL: {reply_url}", non_retryable=True)
+    return match.group(1)
+
 # --- Reply plan (issue #5) ---
 # Patch id guarding the plan step. Review workflows started before the step
 # existed replay without it: workflow.patched() is False for their history.
@@ -55,6 +69,13 @@ DECISION_AT_DEADLINE_PATCH_ID = "decision-wins-at-deadline-v1"
 # refusal could not happen there, so no recorded history reaches the new
 # branch; the marker keeps it so (without it the failure stays a failure).
 REMOVAL_BEFORE_DRAFT_PATCH_ID = "removal-skips-research-and-plan-v1"
+# Patch id: confirm_posted accepts only a direct reply to the target post
+# (its X "replied_to" parent is the target) by the watch's account. Before,
+# it compared the reply's conversation_id with the target id, which on X
+# rejects every reply to a target that is itself a reply (a thread shares the
+# root's conversation_id) and would accept any post in a thread whose root
+# is the target. Histories recorded before replay the old comparison.
+CONFIRM_DIRECT_REPLY_PATCH_ID = "confirm-direct-reply-by-account-v1"
 
 # Update rejection types (issue #15). Validators raise ApplicationError with one
 # of these types; backend/api.py maps the type to an HTTP status and a "code"
@@ -239,9 +260,6 @@ class ReviewWorkflow:
         self.skipped = False
         self.posted_url: Optional[str] = None
         self.reply_post_id: Optional[str] = None
-        # Target post's thread conversation_id from approve's re-fetch (for
-        # target posts that are themselves replies in an X thread).
-        self._target_conversation_id: Optional[str] = None
         self.skip_reason: Optional[str] = None
         self.client_request_id: Optional[str] = None
         # R4-NN5: Store workflow metadata for get_card query
@@ -1396,7 +1414,6 @@ class ReviewWorkflow:
             result_type=Optional[PostLookup] if self._text_free else Optional[Post],
         )
         if post is not None:
-            self._target_conversation_id = post.conversation_id
             return True
         workflow.logger.warning(f"Target post {self.input.post_id} not found on re-fetch (404); removing its text")
         await self._remove_target_post_text()
@@ -1603,9 +1620,11 @@ class ReviewWorkflow:
     
     async def _run_confirm_posted(self, reply_url: str, client_request_id: str) -> str:
         """Body of the confirm_posted update."""
-        # Parse reply post ID from URL (already validated by validator)
-        match = re.search(r'/status/(\d+)', reply_url)
-        reply_post_id = match.group(1)
+        reply_post_id = _reply_post_id_from_url(reply_url)
+        # Histories recorded before the patch check the reply's
+        # conversation_id below; the marker (recorded before the lookup is
+        # scheduled) selects the direct-reply check
+        direct_reply_check = workflow.patched(CONFIRM_DIRECT_REPLY_PATCH_ID)
         
         # Lookup the reply post to verify it exists
         reply_post = await workflow.execute_activity(
@@ -1615,6 +1634,7 @@ class ReviewWorkflow:
                 idempotency_key=f"{workflow.info().workflow_id}:confirm:{reply_post_id}",
                 # issue #23: the founder's reply is a post too; only its conversation is needed
                 summary_only=self._text_free,
+                author_account=self.input.account if direct_reply_check else "",
             ),
             start_to_close_timeout=timedelta(seconds=self.input.config.activity_timeout_short_sec),
             retry_policy=RetryPolicy(maximum_attempts=self.input.config.activity_max_attempts),
@@ -1650,18 +1670,13 @@ class ReviewWorkflow:
                 f"Reply post {reply_post_id} not found (deleted or 404)", non_retryable=True
             )
         
-        # Verify it's a reply to our target post.
-        # On real X API v2, every reply in a thread shares the root post's
-        # conversation_id, so if the target post was itself a reply, the
-        # founder's reply carries the target post's conversation_id rather than
-        # target_id.
+        # Verify it's a reply to our target post
         target_id = self.input.post_id if self._text_free else self.evidence.post_id
-        expected_conversation_ids = {target_id}
-        if self._target_conversation_id:
-            expected_conversation_ids.add(self._target_conversation_id)
-        elif self.input.post and self.input.post.conversation_id:
-            expected_conversation_ids.add(self.input.post.conversation_id)
-        if reply_post.conversation_id not in expected_conversation_ids:
+        if direct_reply_check:
+            self._check_direct_reply_by_account(reply_post, reply_post_id, target_id)
+        elif reply_post.conversation_id != target_id:
+            # The check as recorded before the patch (main 9da2078): replays
+            # of those histories must take the same branch
             raise ApplicationError(
                 f"Post {reply_post_id} (conversation_id={reply_post.conversation_id}) "
                 f"is not a reply to target post {target_id}",
@@ -1686,6 +1701,38 @@ class ReviewWorkflow:
         
         return f"Confirmed reply {reply_post_id}"
     
+    def _check_direct_reply_by_account(self, reply_post, reply_post_id: str, target_id: str) -> None:
+        """Raise unless reply_post replies to target_id and is the watch account's.
+
+        In X API v2 every post in a thread carries the root's conversation_id,
+        so only the "replied_to" parent identifies a direct reply. The author
+        is checked when the lookup reports one (the real client always does;
+        the fake client only when given a founder handle). A text-free
+        Review gets only the activity's verdict (PostLookup.by_author_account),
+        not the author's handle (issue #23).
+        """
+        # PostLookup (text-free) has "" for "not a reply"; Post has None
+        parent_id = reply_post.replied_to_id or None
+        if parent_id != target_id:
+            raise ApplicationError(
+                f"Post {reply_post_id} is not a reply to target post {target_id} "
+                f"(it replies to {f'post {parent_id}' if parent_id else 'no post'})",
+                non_retryable=True,
+            )
+        account = (self.input.account or "").strip().lstrip("@")
+        if isinstance(reply_post, PostLookup):
+            by_account = reply_post.by_author_account
+        else:
+            # The legacy Review's history already holds whole posts
+            author = (reply_post.author.username if reply_post.author else "").strip().lstrip("@")
+            by_account = author.lower() == account.lower() if author and account else None
+        if by_account is False:
+            raise ApplicationError(
+                f"Post {reply_post_id} is not a reply to target post {target_id} "
+                f"by this watch's account @{account}",
+                non_retryable=True,
+            )
+
     @confirm_posted.validator
     def validate_confirm_posted(self, reply_url: str, client_request_id: str) -> None:
         """Validator for confirm_posted Update - checks state and URL format. S-4: Fix .value reference."""

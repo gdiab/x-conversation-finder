@@ -584,3 +584,40 @@ async def test_worker_closes_x_client_on_shutdown(monkeypatch):
         await worker_mod.main()
 
     assert closed == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refs,expected", [
+    # X API v2's shape for a reply (a quote of another post may come with it)
+    ([{"type": "quoted", "id": "555"}, {"type": "replied_to", "id": "2000"}], "2000"),
+    ([{"type": "quoted", "id": "555"}], None),
+    (None, None),
+])
+async def test_lookup_post_reads_the_replied_to_parent(refs, expected):
+    """confirm_posted and check_followup need the post a reply answers:
+    referenced_tweets is requested, and its "replied_to" entry parsed."""
+    tweet = {
+        "id": "3000",
+        "text": "Synthetic reply",
+        "author_id": "a1",
+        "created_at": "2026-11-29T00:00:00.000Z",
+        "conversation_id": "1000",
+    }
+    if refs is not None:
+        tweet["referenced_tweets"] = refs
+    body = {"data": tweet, "includes": {"users": [{"id": "a1", "username": "synthetic_user", "name": "S"}]}}
+    seen = []
+
+    def handler(request):
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, json=body, request=request)
+
+    client = HttpXClient("synthetic-token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    try:
+        post = await client.lookup_post("3000")
+    finally:
+        await client._client.aclose()
+
+    assert post.replied_to_id == expected
+    assert post.conversation_id == "1000"
+    assert "referenced_tweets" in seen[0]["tweet.fields"].split(",")

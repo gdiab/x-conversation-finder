@@ -425,6 +425,13 @@ class ApproveRequest(BaseModel):
     draft_text: str
     draft_gate_state: Optional[str]
 
+    @field_validator("posted_url")
+    @classmethod
+    def trim_posted_url(cls, value: str) -> str:
+        # A pasted URL often carries a space or newline; the workflow's
+        # validator accepts only the bare URL
+        return value.strip()
+
 
 class SkipRequest(BaseModel):
     """Request to skip a review."""
@@ -448,6 +455,13 @@ class ConfirmPostedRequest(BaseModel):
     """Request to confirm posted reply."""
     reply_url: str
     client_request_id: str
+
+    @field_validator("reply_url")
+    @classmethod
+    def trim_reply_url(cls, value: str) -> str:
+        # A pasted URL often carries a space or newline; the workflow's
+        # validator accepts only the bare URL
+        return value.strip()
 
 
 @app.post("/api/watch/start", response_model=StartWatchResponse)

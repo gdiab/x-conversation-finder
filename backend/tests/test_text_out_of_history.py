@@ -74,8 +74,9 @@ class MarkerXClient(FakeXClient):
 
     async def search_recent(self, query, since_id=None, max_results=10):
         if query.startswith("conversation_id:"):
-            reply = replace(marker_post("20001"), text=f"Re: {MARKER} too", conversation_id="9999",
-                            author=_author("zorblaxian_fan"))
+            # As on X: in the target's thread, replying to the founder's reply
+            reply = replace(marker_post("20001"), text=f"Re: {MARKER} too", conversation_id="1001",
+                            author=_author("zorblaxian_fan"), replied_to_id="9999")
             return SearchResult(posts=[reply], newest_id="20001", billable_reads=1)
         posts = [] if since_id else [self.post]
         return SearchResult(posts=posts, newest_id="1001" if posts else since_id, billable_reads=len(posts))
@@ -84,8 +85,13 @@ class MarkerXClient(FakeXClient):
         if post_id == self.gone:
             return None
         if post_id == "9999":
+            # The founder's reply: the Review's account ("test") wrote it
             return replace(marker_post("9999"), text=f"My reply on {MARKER}", conversation_id="1001",
-                           author=_author("founder_zorblaxian"))
+                           author=_author("test"), replied_to_id="1001")
+        if post_id == "9998":
+            # A reply to the target by someone else, whose handle holds the word
+            return replace(marker_post("9998"), text=f"Not mine, {MARKER}", conversation_id="1001",
+                           author=_author("zorblaxian_other"), replied_to_id="1001")
         return replace(self.post, id=post_id)
 
 
@@ -206,6 +212,14 @@ async def test_an_assembled_review_through_edit_nudge_approve_confirm_and_follow
                 APPROVE_URL, str(uuid.uuid4()), False, {"text_sha256": text_digest(nudged), "gate_state": None},
             ])
             await fetch_history_past_approve(handle)
+            # Someone else's reply does not confirm, and its author's handle
+            # stays out of the history (the lookup reports only "not by the
+            # account")
+            with pytest.raises(WorkflowUpdateFailedError) as not_mine:
+                await handle.execute_update(
+                    "confirm_posted", args=["https://x.com/founder/status/9998", str(uuid.uuid4())]
+                )
+            assert "by this watch's account @test" in str(not_mine.value.cause)
             await handle.execute_update("confirm_posted", args=["https://x.com/founder/status/9999", str(uuid.uuid4())])
             await env.sleep(timedelta(days=3, hours=1))
             assert await handle.result() == "followup_due"

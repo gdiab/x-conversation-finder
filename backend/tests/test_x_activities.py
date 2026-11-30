@@ -87,7 +87,8 @@ async def test_search_recent_fake_adapter_allows_zero_poll():
 
 @pytest.mark.asyncio
 async def test_check_followup_uses_explicit_conversation_id_and_filters_thread():
-    """When conversation_id differs from reply_post_id, check_followup queries the thread and filters out reply/older posts."""
+    """When conversation_id differs from reply_post_id, check_followup queries the thread (X's
+    maximum page, newer than the founder's reply) and keeps only the direct replies to that reply."""
     import dataclasses
     from temporalio.testing import ActivityEnvironment
     from backend.activities.x_activities import CheckFollowupInput, XActivities
@@ -96,7 +97,7 @@ async def test_check_followup_uses_explicit_conversation_id_and_filters_thread()
 
     calls = []
 
-    def _post(pid: str, conv_id: str) -> Post:
+    def _post(pid: str, conv_id: str, replied_to_id=None) -> Post:
         return Post(
             id=pid,
             text=f"Post {pid}",
@@ -107,19 +108,24 @@ async def test_check_followup_uses_explicit_conversation_id_and_filters_thread()
             repost_count=0,
             quote_count=0,
             conversation_id=conv_id,
+            replied_to_id=replied_to_id,
         )
 
     class StubXClient(XClientPort):
         async def search_recent(self, query, since_id=None, max_results=10):
             calls.append((query, since_id, max_results))
-            # Simulate X returning root, older reply, founder's own reply, and a genuine follow-up
+            # The thread: root, a reply to it, the founder's reply to the
+            # target 2000, a reply to the founder's reply (the follow-up), and
+            # newer posts elsewhere in the thread that are not follow-ups
             returned = [
                 _post("1000", "1000"),
-                _post("2500", "1000"),
-                _post("3000", "1000"),
-                _post("4000", "1000"),
+                _post("2500", "1000", replied_to_id="1000"),
+                _post("3000", "1000", replied_to_id="2000"),
+                _post("4000", "1000", replied_to_id="3000"),
+                _post("4100", "1000", replied_to_id="2500"),
+                _post("4200", "1000", replied_to_id="4000"),
             ]
-            return SearchResult(posts=returned, newest_id="4000", billable_reads=4)
+            return SearchResult(posts=returned, newest_id="4200", billable_reads=6)
 
         async def lookup_post(self, post_id):
             return None
@@ -134,7 +140,7 @@ async def test_check_followup_uses_explicit_conversation_id_and_filters_thread()
         CheckFollowupInput(reply_post_id="3000", idempotency_key="k", conversation_id="1000"),
     )
 
-    assert calls == [("conversation_id:1000", "3000", 10)]
+    assert calls == [("conversation_id:1000", "3000", 100)]
     assert [p.id for p in replies] == ["4000"]
 
 
@@ -179,6 +185,7 @@ async def test_check_followup_http_client_reads_conversation_id_from_stored_card
                         "author_id": "a_founder",
                         "created_at": "2026-11-29T00:01:00Z",
                         "conversation_id": "1000",
+                        "referenced_tweets": [{"type": "replied_to", "id": "2000"}],
                     },
                     {
                         "id": "4005",
@@ -186,6 +193,15 @@ async def test_check_followup_http_client_reads_conversation_id_from_stored_card
                         "author_id": "a_user",
                         "created_at": "2026-11-29T00:02:00Z",
                         "conversation_id": "1000",
+                        "referenced_tweets": [{"type": "replied_to", "id": "3000"}],
+                    },
+                    {
+                        "id": "4006",
+                        "text": "Someone else's reply to the target",
+                        "author_id": "a_user",
+                        "created_at": "2026-11-29T00:03:00Z",
+                        "conversation_id": "1000",
+                        "referenced_tweets": [{"type": "replied_to", "id": "2000"}],
                     },
                 ],
                 "includes": {
@@ -215,6 +231,8 @@ async def test_check_followup_http_client_reads_conversation_id_from_stored_card
 
     assert seen_params[0]["query"] == "conversation_id:1000"
     assert seen_params[0]["since_id"] == "3000"
+    assert seen_params[0]["max_results"] == "100"
+    assert "referenced_tweets" in seen_params[0]["tweet.fields"].split(",")
     assert [p.id for p in replies] == ["4005"]
 
 

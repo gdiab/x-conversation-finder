@@ -176,7 +176,7 @@ async def test_review_workflow_nudge(make_review_input, x_activities, reply_acti
             client_request_id = str(uuid.uuid4())
             await handle.execute_update(
                 "confirm_posted",
-                args=["https://x.com/test/status/1001", client_request_id]
+                args=["https://x.com/test/status/9999", client_request_id]
             )
             
             # Skip ahead for follow-up
@@ -905,59 +905,47 @@ async def test_review_workflow_url_validation_on_approve_and_confirm(make_review
 
 
 @pytest.mark.asyncio
-async def test_confirm_posted_accepts_reply_to_threaded_target_post(make_review_input, reply_activities):
-    """When the target post is itself a reply in a thread, confirm_posted accepts a reply sharing the root conversation_id."""
+@pytest.mark.parametrize("legacy", [False, True], ids=["text_free", "legacy"])
+async def test_confirm_posted_accepts_only_a_direct_reply_by_the_account(make_review_input, reply_activities, legacy):
+    """X gives every post in a thread the root's conversation_id. When the
+    target is itself a reply, the founder's reply shares the root's id, and so
+    does every other post in the thread: confirm_posted accepts only a post
+    whose replied_to parent is the target and whose author is the account."""
     from dataclasses import replace
     from temporalio.client import WorkflowUpdateFailedError
     from backend.models import Author, Post
 
+    def thread_post(post_id, replied_to_id, username="test", conversation_id="1000"):
+        return Post(
+            id=post_id,
+            text=f"Post {post_id}",
+            author=Author(id=f"u_{username}", username=username, name=username, followers_count=100),
+            created_at="2026-11-29T00:00:00Z",
+            like_count=0,
+            reply_count=0,
+            repost_count=0,
+            quote_count=0,
+            conversation_id=conversation_id,
+            replied_to_id=replied_to_id,
+        )
+
+    # The target replies to the thread root 1000
+    target = replace(thread_post("2000", "1000", username="alice_dev"),
+                     text="Struggling with distributed systems reliability. How do you folks handle eventual consistency?")
+    posts = {
+        "2000": target,
+        "3000": thread_post("3000", "2000", username="Test"),  # the founder's reply (handle case differs)
+        "3100": thread_post("3100", "1000"),  # the account's sibling reply to the root
+        "3200": thread_post("3200", "2000", username="someone_else"),  # someone else's reply to the target
+        "3300": thread_post("3300", None, conversation_id="3300"),  # not a reply at all
+    }
+
     class ThreadedXClient(FakeXClient):
-        def __init__(self, target_post: Post):
-            super().__init__()
-            self._target = target_post
-
         async def lookup_post(self, post_id: str):
-            if post_id == self._target.id:
-                return self._target
-            if post_id == "3000":
-                return Post(
-                    id="3000",
-                    text="Founder reply in thread",
-                    author=Author(id="founder", username="founder", name="Founder", followers_count=100),
-                    created_at="2026-11-29T00:00:00Z",
-                    like_count=0,
-                    reply_count=0,
-                    repost_count=0,
-                    quote_count=0,
-                    conversation_id="1000",  # root tweet of thread, != target.id ("2000")
-                )
-            if post_id == "4000":
-                return Post(
-                    id="4000",
-                    text="Unrelated thread reply",
-                    author=Author(id="founder", username="founder", name="Founder", followers_count=100),
-                    created_at="2026-11-29T00:00:00Z",
-                    like_count=0,
-                    reply_count=0,
-                    repost_count=0,
-                    quote_count=0,
-                    conversation_id="8888",
-                )
-            return None
+            return posts.get(post_id)
 
-    target = Post(
-        id="2000",
-        text="Struggling with distributed systems reliability. How do you folks handle eventual consistency?",
-        author=Author(id="author_2000", username="alice_dev", name="Alice Dev", followers_count=5000),
-        created_at="2026-11-29T00:00:00Z",
-        like_count=15,
-        reply_count=3,
-        repost_count=2,
-        quote_count=0,
-        conversation_id="1000",  # target itself is a reply in thread 1000
-    )
-    x_acts = XActivities(ThreadedXClient(target))
-    review_input = make_review_input(post=target)
+    x_acts = XActivities(ThreadedXClient())
+    review_input = make_review_input(post=target, legacy=legacy)
 
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with Worker(
@@ -979,28 +967,134 @@ async def test_confirm_posted_accepts_reply_to_threaded_target_post(make_review_
             handle = await env.client.start_workflow(
                 ReviewWorkflow.run,
                 review_input,
-                id="review:test:threaded_target_2000",
+                id=f"review:test:threaded_target_2000_{'legacy' if legacy else 'text_free'}",
                 task_queue="test",
             )
             await wait_for_card_ready(handle)
 
             await handle.execute_update(
                 "approve",
-                args=["https://x.com/founder/status/3000", str(uuid.uuid4()), False],
+                args=["https://x.com/test/status/3000", str(uuid.uuid4()), False],
             )
             await env.sleep(1)
 
-            # Unrelated thread is still rejected
-            with pytest.raises(WorkflowUpdateFailedError) as exc_info:
-                await handle.execute_update(
-                    "confirm_posted",
-                    args=["https://x.com/founder/status/4000", str(uuid.uuid4())],
-                )
-            assert "is not a reply to target post" in str(exc_info.value.cause)
+            for post_id, expected in [
+                ("3100", "is not a reply to target post 2000 (it replies to post 1000)"),
+                ("3200", "by this watch's account @test"),
+                ("3300", "(it replies to no post)"),
+            ]:
+                with pytest.raises(WorkflowUpdateFailedError) as exc_info:
+                    await handle.execute_update(
+                        "confirm_posted",
+                        args=[f"https://x.com/test/status/{post_id}", str(uuid.uuid4())],
+                    )
+                assert expected in str(exc_info.value.cause), post_id
 
-            # Reply sharing root conversation_id="1000" is accepted
+            # Uppercase path segment (the validator accepts any case)
             msg = await handle.execute_update(
                 "confirm_posted",
-                args=["https://x.com/founder/status/3000", str(uuid.uuid4())],
+                args=["https://X.com/Test/STATUS/3000", str(uuid.uuid4())],
             )
             assert msg == "Confirmed reply 3000"
+            history = await handle.fetch_history()
+
+    if not legacy:
+        # issue #23: the other author's handle never entered the history
+        assert b"someone_else" not in history.to_json().encode()
+
+
+# ---------- confirm_posted: histories recorded before the direct-reply check ----------
+
+FIXTURES = __import__("pathlib").Path(__file__).parent / "fixtures"
+# Recorded on main 9da2078 (synthetic data, identities and stack traces
+# scrubbed): a text-free Review whose target 2000 replies in thread 1000.
+# The founder's reply 3000 carries conversation_id 1000, so main's check
+# rejected the confirm; the Review stayed approved and running until its
+# confirm wait ended ("approved_not_confirmed").
+REJECTED_THREAD_CONFIRM = (
+    "review_history_main_9da2078_text_free_rejected_thread_confirm.json",
+    "review:test:2000_main_9da2078_rejected_thread_confirm",
+)
+# Recorded on main d296ec3: a confirm main accepted, then the follow-up
+CONFIRMED_FOLLOWUP = (
+    "review_history_main_d296ec3_text_free_assembled_followup.json",
+    "review:test:1001_main_d296ec3_assembled",
+)
+
+
+def _fixture_history(fixture):
+    from temporalio.client import WorkflowHistory
+
+    name, workflow_id = fixture
+    return WorkflowHistory.from_json(workflow_id, (FIXTURES / name).read_text())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fixture", [REJECTED_THREAD_CONFIRM, CONFIRMED_FOLLOWUP], ids=["rejected", "confirmed"])
+async def test_confirms_recorded_before_the_direct_reply_check_replay(fixture):
+    """Without the patch marker in the history, confirm_posted takes main's
+    conversation_id comparison, so neither a rejected confirm (no card write
+    after it) nor an accepted one (a card write, then the follow-up) changes
+    the commands on replay."""
+    from temporalio.worker import Replayer
+
+    await Replayer(workflows=[ReviewWorkflow]).replay_workflow(_fixture_history(fixture))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fixture", [REJECTED_THREAD_CONFIRM, CONFIRMED_FOLLOWUP], ids=["rejected", "confirmed"])
+async def test_control_the_direct_reply_check_without_its_patch_breaks_those_replays(fixture, monkeypatch):
+    """Positive control: taking the new check on those histories (patched()
+    forced True for its id) fails the replay, so the replays above test the
+    patch. The rejected history would schedule update_card where the recorded
+    confirm failed; the confirmed one fails its reply's check (the recorded
+    lookup has no replied_to id) where the recorded confirm wrote the card."""
+    from temporalio import workflow as temporal_workflow
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner
+    from backend.workflows import review as review_module
+
+    real_patched = temporal_workflow.patched
+
+    def forced(patch_id):
+        if patch_id == review_module.CONFIRM_DIRECT_REPLY_PATCH_ID:
+            return True
+        return real_patched(patch_id)
+
+    monkeypatch.setattr(review_module.workflow, "patched", forced)
+    if fixture is REJECTED_THREAD_CONFIRM:
+        # This replay schedules update_card only if the reply passes the new
+        # check, so give the recorded lookup what X would have reported
+        monkeypatch.setattr(
+            ReviewWorkflow,
+            "_check_direct_reply_by_account",
+            lambda self, reply_post, reply_post_id, target_id: None,
+        )
+    # Unsandboxed, so the patches above reach the workflow class (the sandbox
+    # imports the workflow module afresh)
+    result = await Replayer(
+        workflows=[ReviewWorkflow], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(_fixture_history(fixture), raise_on_replay_failure=False)
+    assert result.replay_failure is not None
+    assert "nondetermin" in f"{type(result.replay_failure).__name__} {result.replay_failure}".lower()
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("https://x.com/test/status/3000", "3000"),
+    ("https://X.COM/Test/STATUS/3000?s=20", "3000"),
+    ("https://x.com/i/web/status/3000/photo/1", "3000"),
+    # As recorded before: the first lowercase /status/<id> match wins
+    ("https://x.com/test/status/3000?ref=/STATUS/9", "3000"),
+])
+def test_the_reply_id_parse_matches_the_validator_and_never_raises_on_a_valid_url(url, expected):
+    from backend.workflows.review import _X_POST_URL_RE, _reply_post_id_from_url
+
+    assert _X_POST_URL_RE.match(url)
+    assert _reply_post_id_from_url(url) == expected
+
+
+def test_the_reply_id_parse_fails_only_the_update():
+    from temporalio.exceptions import ApplicationError
+    from backend.workflows.review import _reply_post_id_from_url
+
+    with pytest.raises(ApplicationError):
+        _reply_post_id_from_url("https://x.com/test/posts/3000")
