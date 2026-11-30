@@ -23,14 +23,14 @@ import json
 import logging
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Iterable, List, Optional, Type, TypeVar
+from typing import Any, Iterable, List, Optional, Sequence, Set, Type, TypeVar
 
-from sqlalchemy import text as sql_text
+from sqlalchemy import func, literal_column, select, text as sql_text, union
 from sqlalchemy.exc import SQLAlchemyError
 from temporalio.converter import DataConverter, value_to_type
 from temporalio.exceptions import ApplicationError
 
-from backend.database import ReviewDocDB, StoredPostDB, get_db
+from backend.database import ReviewCardDB, ReviewDocDB, StoredPostDB, get_db
 from backend.models import Post
 
 T = TypeVar("T")
@@ -202,6 +202,33 @@ def post_removed(post_id: str) -> bool:
 
 # ---------- posts ----------
 
+# Chunk size for SQLite IN (...) clauses across UNION queries (2 * 400 < 999 bind limit)
+_REMOVED_BATCH_CHUNK_SIZE = 400
+# Literal JSON path so SQLite matches ix_review_cards_post_id expression index
+_POST_ID_JSON_PATH = literal_column("'$.id'")
+
+
+def _removed_post_ids(db, post_ids: Sequence[str]) -> Set[str]:
+    """Return the subset of `post_ids` whose removal is recorded on either
+    StoredPostDB or ReviewCardDB, using one UNION query per chunk."""
+    removed: Set[str] = set()
+    if not post_ids:
+        return removed
+    for start in range(0, len(post_ids), _REMOVED_BATCH_CHUNK_SIZE):
+        chunk = list(post_ids[start:start + _REMOVED_BATCH_CHUNK_SIZE])
+        stored_q = select(StoredPostDB.post_id).where(
+            StoredPostDB.post_id.in_(chunk),
+            StoredPostDB.post_data["text_removed"].as_boolean() == True,  # noqa: E712
+        )
+        cards_q = select(func.json_extract(ReviewCardDB.post_data, _POST_ID_JSON_PATH)).where(
+            func.json_extract(ReviewCardDB.post_data, _POST_ID_JSON_PATH).in_(chunk),
+            ReviewCardDB.post_data["text_removed"].as_boolean() == True,  # noqa: E712
+        )
+        rows = db.execute(union(stored_q, cards_q)).scalars().all()
+        removed.update(r for r in rows if r is not None)
+    return removed
+
+
 @_text_safe
 def store_posts(posts: Iterable[Post]) -> List[str]:
     """Store the posts a search found; return their ids in order.
@@ -213,18 +240,27 @@ def store_posts(posts: Iterable[Post]) -> List[str]:
     """
     from backend.activities.store_activities import redact_removed_post
 
-    ids = []
+    post_list = list(posts)
+    if not post_list:
+        return []
+    ids = [post.id for post in post_list]
+    unique_ids = list(dict.fromkeys(ids))
+
     db = get_db()
     try:
         db.execute(sql_text("BEGIN IMMEDIATE"))
-        for post in posts:
-            ids.append(post.id)
+        removed_ids = _removed_post_ids(db, unique_ids)
+        now = _now()
+        for post in post_list:
             data = to_json(post)
-            if _post_removed(db, post.id):
+            if post.id in removed_ids:
                 data = redact_removed_post(data)  # issue #35: no author or URL either
-            db.merge(StoredPostDB(post_id=post.id, post_data=data, stored_at=_now()))
+            db.merge(StoredPostDB(post_id=post.id, post_data=data, stored_at=now))
         db.commit()
         return ids
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 

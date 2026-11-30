@@ -1,22 +1,20 @@
 """Storage activities for review cards using SQLite."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Optional, Dict, Any, List, Union
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 import asyncio
 import logging
-from sqlalchemy import text as sql_text
+from sqlalchemy import func, literal_column, text as sql_text
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend.models import ReviewCard, Evidence
+from backend.models.review import draft_to_dict, evidence_to_dict
 from backend.reach import compute_reach, queue_priority, reach_highlighted
-from backend.models.reply_plan import reply_plan_card_fields
 from backend.models.written import (
     DRAFT_MODE_WRITTEN,
-    draft_mode_card_fields,
     sentence_check_card_fields,
-    written_draft_card_fields,
 )
 
 # Placeholder for post text removed under X's removal duty (ADR-0006); the
@@ -514,88 +512,7 @@ def _card_to_db(card: ReviewCard) -> ReviewCardDB:
         post_data=post_data,
         # issue #49: from the post's metrics, in the activity (no workflow change)
         reach=compute_reach(post_data),
-        evidence_data={
-            "post_id": card.evidence.post_id,
-            "matched_topic": card.evidence.matched_topic,
-            "why_it_fits": card.evidence.why_it_fits,
-            "confidence_score": card.evidence.confidence_score,
-            "confidence_inputs": card.evidence.confidence_inputs,
-            "founder_materials": [
-                {
-                    "source": m.source,
-                    "passage": m.passage,
-                    "relevance": m.relevance,
-                    "passage_id": m.passage_id,
-                }
-                for m in card.evidence.founder_materials
-            ],
-            "draft": {
-                "text": card.evidence.draft.text,
-                "segments": [
-                    {
-                        "kind": s.kind,
-                        "text": s.text,
-                        "source_passage_id": s.source_passage_id,
-                        "sentence_index": s.sentence_index,
-                        "phrase_id": s.phrase_id,  # issue #9: removal keeps valid phrase segments
-                    }
-                    for s in card.evidence.draft.segments
-                ],
-                "claim_gate": {
-                    "passed": card.evidence.draft.claim_gate.passed,
-                    "segments": [
-                        {
-                            "kind": s.kind,
-                            "text": s.text,
-                            "source_passage_id": s.source_passage_id,
-                            "sentence_index": s.sentence_index,
-                            "phrase_id": s.phrase_id,  # issue #9: removal keeps valid phrase segments
-                        }
-                        for s in card.evidence.draft.claim_gate.segments
-                    ],
-                    "failed_sentences": [
-                        {
-                            "sentence": sentence,
-                            "reason": reason,
-                        }
-                        for sentence, reason in card.evidence.draft.claim_gate.failed_sentences
-                    ],
-                    "reasoning": card.evidence.draft.claim_gate.reasoning,
-                    # Legacy fields for backwards compatibility
-                    "claims": [
-                        {
-                            "text": c.text,
-                            "cited_passage_ids": c.cited_passage_ids,
-                            "quoted_spans": c.quoted_spans,
-                        }
-                        for c in card.evidence.draft.claim_gate.claims
-                    ],
-                    "failed_claims": [
-                        {
-                            "claim": {
-                                "text": c.text,
-                                "cited_passage_ids": c.cited_passage_ids,
-                                "quoted_spans": c.quoted_spans,
-                            },
-                            "reason": reason,
-                        }
-                        for c, reason in card.evidence.draft.claim_gate.failed_claims
-                    ],
-                },
-                "steers_applied": card.evidence.draft.steers_applied,
-                "token_count": card.evidence.draft.token_count,
-                "model_used": card.evidence.draft.model_used,
-                "input_tokens": card.evidence.draft.input_tokens,
-                "output_tokens": card.evidence.draft.output_tokens,
-                "plan_conformance_failures": list(card.evidence.draft.plan_conformance_failures),  # issue #5
-                **written_draft_card_fields(card.evidence.draft),  # issue #12
-            } if card.evidence.draft else None,
-            "skip_reason": card.evidence.skip_reason,
-            # Issue #4: should-we-reply features and checks
-            "reply_fit": asdict(card.evidence.reply_fit) if card.evidence.reply_fit else None,
-            **reply_plan_card_fields(card.evidence),  # issue #5
-            **draft_mode_card_fields(card.evidence),  # issue #12
-        },
+        evidence_data=evidence_to_dict(card.evidence),
         status=status_str,
         created_at=card.created_at,
         updated_at=card.updated_at,
@@ -608,15 +525,22 @@ def _card_to_db(card: ReviewCard) -> ReviewCardDB:
         edited_text_gate_results=[
             sentence_check_card_fields(r) for r in card.edited_text_gate_results
         ] if card.edited_text_gate_results else None,
+        edited_text_gate_state=card.edited_text_gate_state,
         post_anyway=card.post_anyway,
         post_anyway_failing_sentences=card.post_anyway_failing_sentences,
     )
 
 
+# SQLite expression indexes match only when the JSON path argument is a SQL
+# literal ('$.id' / '$.text_removed'), not a bound parameter (?).
+_POST_ID_JSON_PATH = literal_column("'$.id'")
+_TEXT_REMOVED_JSON_PATH = literal_column("'$.text_removed'")
+
+
 def _post_removal_recorded(db, post_id: str) -> bool:
     """Whether any stored card of this post records a removal (issue #9)."""
     return db.query(ReviewCardDB.workflow_id).filter(
-        ReviewCardDB.post_data["id"].as_string() == post_id,
+        func.json_extract(ReviewCardDB.post_data, _POST_ID_JSON_PATH) == post_id,
         ReviewCardDB.post_data["text_removed"].as_boolean() == True,  # noqa: E712
     ).first() is not None
 
@@ -907,67 +831,7 @@ def _update_card_in_transaction(input: UpdateCardInput) -> bool:
             value = evidence_value
             evidence_data = card_db.evidence_data.copy()  # Make a new dict
             if hasattr(value, 'draft') and value.draft:
-                evidence_data["draft"] = {
-                    "text": value.draft.text,
-                    "segments": [
-                        {
-                            "kind": s.kind,
-                            "text": s.text,
-                            "source_passage_id": s.source_passage_id,
-                            "sentence_index": s.sentence_index,
-                            "phrase_id": s.phrase_id,  # issue #9: removal keeps valid phrase segments
-                        }
-                        for s in value.draft.segments
-                    ],
-                    "claim_gate": {
-                        "passed": value.draft.claim_gate.passed,
-                        "segments": [
-                            {
-                                "kind": s.kind,
-                                "text": s.text,
-                                "source_passage_id": s.source_passage_id,
-                                "sentence_index": s.sentence_index,
-                                "phrase_id": s.phrase_id,  # issue #9: removal keeps valid phrase segments
-                            }
-                            for s in value.draft.claim_gate.segments
-                        ],
-                        "failed_sentences": [
-                            {
-                                "sentence": sentence,
-                                "reason": reason,
-                            }
-                            for sentence, reason in value.draft.claim_gate.failed_sentences
-                        ],
-                        "reasoning": value.draft.claim_gate.reasoning,
-                        # Legacy fields
-                        "claims": [
-                            {
-                                "text": c.text,
-                                "cited_passage_ids": c.cited_passage_ids,
-                                "quoted_spans": c.quoted_spans,
-                            }
-                            for c in value.draft.claim_gate.claims
-                        ],
-                        "failed_claims": [
-                            {
-                                "claim": {
-                                    "text": c.text,
-                                    "cited_passage_ids": c.cited_passage_ids,
-                                    "quoted_spans": c.quoted_spans,
-                                },
-                                "reason": reason,
-                            }
-                            for c, reason in value.draft.claim_gate.failed_claims
-                        ],
-                    },
-                    "steers_applied": value.draft.steers_applied,
-                    "token_count": value.draft.token_count,
-                    "model_used": value.draft.model_used,
-                    "input_tokens": value.draft.input_tokens,
-                    "output_tokens": value.draft.output_tokens,
-                    "plan_conformance_failures": list(value.draft.plan_conformance_failures),  # issue #5
-                    **written_draft_card_fields(value.draft),  # issue #12
-                }
+                evidence_data["draft"] = draft_to_dict(value.draft)
             card_db.evidence_data = evidence_data
             flag_modified(card_db, "evidence_data")
         
@@ -1011,8 +875,8 @@ def stored_failing_sentences_in(db, workflow_id: str, post_id: str, results_slot
     """The failing sentences of one stored edit check (issue #23): the
     assembled re-gate's results, or the written check's."""
     from backend import review_docs
+    from backend.models.review import SentenceGateResult
     from backend.models.written import WrittenCheckResult
-    from backend.activities.claim_gate_activity import SentenceGateResult
 
     if results_slot:
         results = review_docs.load_doc_in(db, workflow_id, post_id, results_slot, List[SentenceGateResult])
@@ -1034,8 +898,8 @@ def _apply_text_free_update(db, card_db: ReviewCardDB, input: UpdateCardInput) -
     review_docs.doc_written_later), so the current evidence follows the card.
     """
     from backend import review_docs
+    from backend.models.review import SentenceGateResult
     from backend.models.written import WrittenCheckResult
-    from backend.activities.claim_gate_activity import SentenceGateResult
 
     post_id = input.post_id
     workflow_id = input.workflow_id
@@ -1074,20 +938,7 @@ def _get_card_sync(input: GetCardInput) -> Optional[Dict]:
         if not card_db:
             return None
         
-        # Return as dict
-        return {
-            "workflow_id": card_db.workflow_id,
-            "post": card_db.post_data,
-            "evidence": card_db.evidence_data,
-            "status": card_db.status,
-            "created_at": card_db.created_at,
-            "updated_at": card_db.updated_at,
-            "approved_by": card_db.approved_by,
-            "posted_url": card_db.posted_url,
-            "reply_post_id": card_db.reply_post_id,
-            "skip_reason": card_db.skip_reason,
-            "followup_replies": card_db.followup_replies if card_db.followup_replies else None,
-        }
+        return _card_dict(card_db)
     finally:
         db.close()
 
@@ -1162,7 +1013,7 @@ def redact_recorded_removals() -> RecordedRemovals:
     try:
         db.execute(sql_text("BEGIN IMMEDIATE"))
         cards = db.query(ReviewCardDB).filter(
-            ReviewCardDB.post_data["text_removed"].as_boolean() == True,  # noqa: E712
+            func.json_extract(ReviewCardDB.post_data, _TEXT_REMOVED_JSON_PATH) == True,  # noqa: E712
         ).all()
         stored_posts = db.query(StoredPostDB).filter(
             StoredPostDB.post_data["text_removed"].as_boolean() == True,  # noqa: E712
@@ -1233,7 +1084,7 @@ def _delete_post_text_in_transaction(input: DeletePostTextInput) -> bool:
             cards += [
                 other
                 for other in db.query(ReviewCardDB).filter(
-                    ReviewCardDB.post_data["id"].as_string() == input.post_id,
+                    func.json_extract(ReviewCardDB.post_data, _POST_ID_JSON_PATH) == input.post_id,
                     ReviewCardDB.workflow_id != input.workflow_id,
                 )
             ]

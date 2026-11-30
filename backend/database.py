@@ -4,13 +4,14 @@ Database setup and models for SQLite persistence.
 Per B3: Worker and API are separate processes, so in-memory store doesn't work.
 """
 
+from contextlib import contextmanager
 from sqlalchemy import create_engine, event, Column, String, Float, JSON, DateTime, Boolean, Integer, text
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Iterator, Optional
 import json
 import logging
+import threading
 
 from backend.config import get_settings
 
@@ -152,35 +153,46 @@ class BudgetReconciliationDB(Base):
 # Global engine and session factory
 _engine = None
 _SessionLocal = None
+_engine_lock = threading.Lock()
 
 
 def get_engine():
     """Get or create the database engine (B3: resolved to absolute path)."""
     global _engine
     if _engine is None:
-        settings = get_settings()
-        resolved_url = settings.get_resolved_database_url()
-        logger.info(f"Database URL resolved to: {resolved_url}")
-        _engine = create_engine(
-            resolved_url,
-            connect_args={"check_same_thread": False} if "sqlite" in resolved_url else {}
-        )
-        if "sqlite" in resolved_url:
-            event.listen(_engine, "connect", _sqlite_secure_delete)
-        Base.metadata.create_all(_engine)
-        # issue #49: here, not in init_db, because the worker (which writes
-        # cards) never calls init_db and may start first after an upgrade
-        _migrate_add_reach(_engine)
+        with _engine_lock:
+            if _engine is None:
+                settings = get_settings()
+                resolved_url = settings.get_resolved_database_url()
+                logger.info(f"Database URL resolved to: {resolved_url}")
+                engine = create_engine(
+                    resolved_url,
+                    connect_args={"check_same_thread": False} if "sqlite" in resolved_url else {}
+                )
+                if "sqlite" in resolved_url:
+                    event.listen(engine, "connect", _sqlite_secure_delete)
+                Base.metadata.create_all(engine)
+                if "sqlite" in resolved_url:
+                    with engine.connect() as conn:
+                        conn.execute(text("PRAGMA journal_mode=WAL"))
+                        conn.commit()
+                # Run schema migrations here (not only in init_db), because the
+                # worker never calls init_db and may start before the API.
+                _migrate_add_edit_seq(engine)
+                _migrate_add_reach(engine)
+                _migrate_add_review_card_indexes(engine)
+                _engine = engine
     return _engine
 
 
 def _sqlite_secure_delete(dbapi_connection, connection_record) -> None:
     """Issue #23: SQLite overwrites deleted content with zeros (removal duty,
-    ADR-0006). secure_delete is a per-connection setting, so every new
-    connection of the pool sets it."""
+    ADR-0006), and sets busy_timeout explicitly to 5000 ms (matching Python's
+    sqlite3 default) on every new pooled connection."""
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute("PRAGMA secure_delete=ON")
+        cursor.execute("PRAGMA busy_timeout=5000")
     finally:
         cursor.close()
 
@@ -215,7 +227,10 @@ def get_session_factory():
     """Get or create the session factory."""
     global _SessionLocal
     if _SessionLocal is None:
-        _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=get_engine())
+        engine = get_engine()
+        with _engine_lock:
+            if _SessionLocal is None:
+                _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     return _SessionLocal
 
 
@@ -225,20 +240,25 @@ def get_db() -> Session:
     return SessionLocal()
 
 
+@contextmanager
+def db_session() -> Iterator[Session]:
+    """Context manager yielding a database session that rolls back on error and always closes."""
+    db = get_db()
+    try:
+        yield db
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def init_db() -> bool:
     """Initialize database with WAL mode (B3). Returns whether a WAL
     checkpoint after the issue #35 backfill is still pending."""
     engine = get_engine()
     Base.metadata.create_all(engine)
-    
-    # Enable WAL mode for SQLite (B3)
-    if "sqlite" in str(engine.url):
-        with engine.connect() as conn:
-            conn.execute(text("PRAGMA journal_mode=WAL"))
-            conn.commit()
-    
-    # QA R13: Run migrations for existing databases
-    _migrate_add_edit_seq(engine)
+
     # issue #35: removals recorded before the author, the post URL and the
     # founder's edit were removed too
     from backend.activities.store_activities import redact_recorded_removals
@@ -252,26 +272,32 @@ def init_db() -> bool:
     return result.checkpoint_pending
 
 
-def _migrate_add_edit_seq(engine):
+def _migrate_add_edit_seq(engine) -> None:
     """
     QA R13: Migration to add edit_seq column to review_cards.
-    
-    This migration is idempotent - it checks if the column exists before adding it.
+
+    Idempotent. Tolerates concurrent API and worker startup races.
     """
     if "sqlite" not in str(engine.url):
         # Only needed for SQLite; other DBs handle this differently
         return
-    
+    from sqlalchemy.exc import OperationalError
+
+    def has_column(conn) -> bool:
+        return "edit_seq" in [row[1] for row in conn.execute(text("PRAGMA table_info(review_cards)"))]
+
     with engine.connect() as conn:
-        # Check if edit_seq column exists
-        result = conn.execute(text("PRAGMA table_info(review_cards)"))
-        columns = [row[1] for row in result]
-        
-        if 'edit_seq' not in columns:
+        if has_column(conn):
+            return
+        try:
             logger.info("Adding edit_seq column to review_cards table")
             conn.execute(text("ALTER TABLE review_cards ADD COLUMN edit_seq INTEGER DEFAULT 0"))
             conn.commit()
             logger.info("Migration complete: edit_seq column added")
+        except OperationalError:
+            conn.rollback()
+            if not has_column(conn):
+                raise
 
 
 def _migrate_add_reach(engine) -> None:
@@ -298,3 +324,44 @@ def _migrate_add_reach(engine) -> None:
             conn.rollback()
             if not has_column(conn):
                 raise
+
+
+def _migrate_add_review_card_indexes(engine) -> None:
+    """Add idempotent SQLite expression indexes on review_cards.post_data.
+
+    Tolerates concurrent API and worker startup races just like _migrate_add_reach.
+    """
+    if "sqlite" not in str(engine.url):
+        return
+    from sqlalchemy.exc import OperationalError
+
+    index_statements = (
+        (
+            "ix_review_cards_post_id",
+            "CREATE INDEX IF NOT EXISTS ix_review_cards_post_id "
+            "ON review_cards (json_extract(post_data, '$.id'))",
+        ),
+        (
+            "ix_review_cards_text_removed",
+            "CREATE INDEX IF NOT EXISTS ix_review_cards_text_removed "
+            "ON review_cards (json_extract(post_data, '$.text_removed'))",
+        ),
+    )
+
+    def has_index(conn, name: str) -> bool:
+        return any(
+            row[1] == name
+            for row in conn.execute(text("PRAGMA index_list(review_cards)")).fetchall()
+        )
+
+    with engine.connect() as conn:
+        for name, ddl in index_statements:
+            if has_index(conn, name):
+                continue
+            try:
+                conn.execute(text(ddl))
+                conn.commit()
+            except OperationalError:
+                conn.rollback()
+                if not has_index(conn, name):
+                    raise
