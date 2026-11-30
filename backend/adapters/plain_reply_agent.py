@@ -107,8 +107,8 @@ def post_text_in_block(post_text: str) -> str:
     them (none of the 401 posts stored on 2026-11-29 has one) is unchanged,
     so its prompt is the same as before this guard. The wording around the
     post is deliberately left alone: in the research eval for PR #55, every
-    added sentence there and per-call random markers moved the model's
-    vendor_post answers.
+    added sentence there, and per-call random markers alone, went with more
+    vendor_post skips than two runs of the unchanged prompt.
     """
     text = post_text
     while POST_START in text or POST_END in text:
