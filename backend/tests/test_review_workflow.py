@@ -1022,6 +1022,31 @@ CONFIRMED_FOLLOWUP = (
 )
 
 
+def _with_confirm_lookup_fields(fixture, fields):
+    """The fixture's history with fields added to its confirm lookup's result."""
+    import base64
+    import json as json_module
+    from temporalio.client import WorkflowHistory
+
+    name, workflow_id = fixture
+    data = json_module.loads((FIXTURES / name).read_text())
+    scheduled = {}
+    changed = 0
+    for event in data["events"]:
+        attrs = event.get("activityTaskScheduledEventAttributes")
+        if attrs:
+            [arg] = attrs["input"]["payloads"]
+            scheduled[event["eventId"]] = json_module.loads(base64.b64decode(arg["data"]))
+        attrs = event.get("activityTaskCompletedEventAttributes")
+        if attrs and ":confirm:" in scheduled.get(attrs["scheduledEventId"], {}).get("idempotency_key", ""):
+            [result] = attrs["result"]["payloads"]
+            value = {**json_module.loads(base64.b64decode(result["data"])), **fields}
+            result["data"] = base64.b64encode(json_module.dumps(value).encode()).decode()
+            changed += 1
+    assert changed == 1
+    return WorkflowHistory.from_json(workflow_id, json_module.dumps(data))
+
+
 def _fixture_history(fixture):
     from temporalio.client import WorkflowHistory
 
@@ -1046,7 +1071,8 @@ async def test_confirms_recorded_before_the_direct_reply_check_replay(fixture):
 async def test_control_the_direct_reply_check_without_its_patch_breaks_those_replays(fixture, monkeypatch):
     """Positive control: taking the new check on those histories (patched()
     forced True for its id) fails the replay, so the replays above test the
-    patch. The rejected history would schedule update_card where the recorded
+    patch. The rejected history (its confirm lookup given the fields the
+    patched lookup returns) would schedule update_card where the recorded
     confirm failed; the confirmed one fails its reply's check (the recorded
     lookup has no replied_to id) where the recorded confirm wrote the card."""
     from temporalio import workflow as temporal_workflow
@@ -1061,19 +1087,19 @@ async def test_control_the_direct_reply_check_without_its_patch_breaks_those_rep
         return real_patched(patch_id)
 
     monkeypatch.setattr(review_module.workflow, "patched", forced)
+    history = _fixture_history(fixture)
     if fixture is REJECTED_THREAD_CONFIRM:
-        # This replay schedules update_card only if the reply passes the new
-        # check, so give the recorded lookup what X would have reported
-        monkeypatch.setattr(
-            ReviewWorkflow,
-            "_check_direct_reply_by_account",
-            lambda self, reply_post, reply_post_id, target_id: None,
+        # The new check accepts only what X now reports for the reply (its
+        # replied_to parent and author verdict); give the recorded lookup
+        # those fields, so the unmodified check accepts and schedules update_card
+        history = _with_confirm_lookup_fields(
+            fixture, {"replied_to_id": "2000", "by_author_account": True}
         )
     # Unsandboxed, so the patches above reach the workflow class (the sandbox
     # imports the workflow module afresh)
     result = await Replayer(
         workflows=[ReviewWorkflow], workflow_runner=UnsandboxedWorkflowRunner()
-    ).replay_workflow(_fixture_history(fixture), raise_on_replay_failure=False)
+    ).replay_workflow(history, raise_on_replay_failure=False)
     assert result.replay_failure is not None
     assert "nondetermin" in f"{type(result.replay_failure).__name__} {result.replay_failure}".lower()
 
