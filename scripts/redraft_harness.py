@@ -353,6 +353,50 @@ async def run(args) -> None:
     print(f"wrote {out_dir}/report.json and summary.md")
 
 
+async def prepare_thread_copies(args) -> None:
+    """Write before.db and after.db for the whole-post and author-thread eval
+    (backend/eval/thread_copies.py): copies of --db holding a sample of
+    cards, long or threaded posts first; after.db with each post's whole
+    text and author thread re-read from X through the app's own code. --db
+    is only read (SQLite backup over a read-only connection)."""
+    from backend.adapters import HttpXClient
+    from backend.config import get_settings
+    from backend.eval.thread_copies import prepare_thread_copies as prepare
+    from backend.eval.written_harness import SpendCap, WatchSettings
+
+    settings = get_settings()
+    if settings.x_client_adapter != "real" or not settings.x_bearer_token:
+        sys.exit("prepare-thread-copies reads X: it needs X_CLIENT_ADAPTER=real and X_BEARER_TOKEN")
+    db = Path(args.db)
+    out_dir = Path(args.out_dir)
+    if not db.exists():
+        sys.exit(f"--db {db} does not exist")
+    for name in ("before.db", "after.db", "source-copy.db", "summary.json"):
+        ensure_ignored(out_dir / name)
+        if (out_dir / name).exists() and os.path.samefile(out_dir / name, db):
+            sys.exit("--out-dir would overwrite --db")
+    if args.limit < 1:
+        sys.exit("--limit must be 1 or more")
+    raw = json.loads(Path(args.settings).read_text())
+    if not isinstance(raw.get("watches"), dict) or not isinstance(raw.get("review_topics"), dict):
+        sys.exit("--settings is not an export-settings file (it needs \"watches\" and \"review_topics\")")
+    by_key = {key: WatchSettings(**value) for key, value in raw["watches"].items()}
+    try:
+        cap = SpendCap(args.max_cost, 0.0, 0.0)
+    except ValueError as e:
+        sys.exit(f"--max-cost: {e}")
+    summary = await prepare(
+        db, out_dir, raw["review_topics"], by_key,
+        HttpXClient(bearer_token=settings.x_bearer_token), cap,
+        limit=args.limit, cost_per_read=settings.x_post_read_cost,
+        max_earlier=settings.author_thread_max_earlier, max_later=settings.author_thread_max_later,
+        max_chars=settings.author_thread_max_chars,
+    )
+    safe_write(out_dir / "summary.json", json.dumps(summary, indent=2))
+    print(json.dumps({k: v for k, v in summary.items() if k != "per_card"}, indent=2))
+    print(f"wrote {out_dir}/before.db, after.db and summary.json")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -384,8 +428,23 @@ def main() -> None:
         help="do not look each post up on X first; only for a database of synthetic posts (issue #31)",
     )
 
+    prep = sub.add_parser(
+        "prepare-thread-copies",
+        help="copy the database into before.db/after.db with whole posts and author threads re-read from X",
+    )
+    prep.add_argument("--db", required=True, help="the app's SQLite database (only read, through a backup)")
+    prep.add_argument("--settings", required=True, help="the export-settings JSON file")
+    prep.add_argument("--out-dir", required=True, help="a git-ignored directory for before.db, after.db, summary.json")
+    prep.add_argument("--limit", type=int, default=20, help="cards in the sample (default 20), long or threaded first")
+    prep.add_argument(
+        "--max-cost", type=float, default=0.50,
+        help="cap in USD on the X reads (default 0.50), priced with X_POST_READ_COST; a call that could pass it "
+             "is refused before it is sent",
+    )
+
     args = parser.parse_args()
-    asyncio.run(export_settings(args) if args.command == "export-settings" else run(args))
+    commands = {"export-settings": export_settings, "run": run, "prepare-thread-copies": prepare_thread_copies}
+    asyncio.run(commands[args.command](args))
 
 
 if __name__ == "__main__":
