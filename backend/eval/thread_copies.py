@@ -341,6 +341,15 @@ def _write_copy(
         ids = list(keep)
         placeholders = ",".join("?" for _ in ids) or "''"
         conn.execute(f"DELETE FROM review_cards WHERE workflow_id NOT IN ({placeholders})", ids)
+        # The harnesses read the cards only: keep no other post's stored
+        # text or working documents (a post X reported gone included)
+        tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "review_docs" in tables:
+            conn.execute("DELETE FROM review_docs")
+        if "stored_posts" in tables:
+            kept_posts = [str(row_for(w)[0].get("id")) for w in ids]
+            marks = ",".join("?" for _ in kept_posts) or "''"
+            conn.execute(f"DELETE FROM stored_posts WHERE post_id NOT IN ({marks})", kept_posts)
         for workflow_id in ids:
             post, evidence = row_for(workflow_id)
             evidence = dict(evidence)

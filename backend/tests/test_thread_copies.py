@@ -53,6 +53,7 @@ def _make_db(path, cards):
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE review_cards (workflow_id TEXT, post_data TEXT, evidence_data TEXT, created_at TEXT)")
     conn.execute("CREATE TABLE stored_posts (post_id TEXT, post_data TEXT)")
+    conn.executemany("INSERT INTO stored_posts VALUES (?, '{}')", [("3003",), ("3006",), ("3004",)])
     conn.executemany("INSERT INTO review_cards VALUES (?, ?, ?, ?)", cards)
     conn.commit()
     conn.close()
@@ -136,6 +137,10 @@ async def test_after_gets_the_whole_post_and_thread_and_the_source_is_unchanged(
     for _, ev in list(before.values()) + list(after.values()):
         assert ev["reply_plan"] is None and ev["reply_plan_errors"] == [] and ev["draft"]
     assert not (tmp_path / "out" / "source-copy.db").exists()
+    # No other post's stored text or working documents stay in the copies
+    for name in ("before.db", "after.db"):
+        conn = sqlite3.connect(tmp_path / "out" / name)
+        assert conn.execute("SELECT COUNT(*) FROM stored_posts WHERE post_id NOT IN ('3003', '3101')").fetchone()[0] == 0
 
 
 @pytest.mark.asyncio

@@ -21,7 +21,8 @@ export interface ThreadPost {
 }
 
 // The author's thread around the post (backend/author_thread.py): read after
-// research and before the plan, so the plan and drafts saw it.
+// research and before the plan; the plan and a written draft are given it
+// (an assembled draft is not).
 //   read          - the author's posts around this one were read (maybe none)
 //   not_in_thread - nothing suggested a thread by the author; nothing was read
 //   not_read      - the read failed or the X budget refused it

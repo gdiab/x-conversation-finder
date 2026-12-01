@@ -268,8 +268,12 @@ async def read_author_thread(
                     if p.author is not None and p.author.id == author_id
                     and p.replied_to_id == current.id and p.id not in seen
                 ]
+                if result.billable_reads > len(result.posts):
+                    # X billed a post the adapter could not convert (its
+                    # author missing from includes): it may be the next one
+                    thread.later_complete = False
                 if not replies:
-                    break  # the thread ends here
+                    break  # the thread ends here (or goes on unreadable)
                 if result.billable_reads >= FOLLOWUP_PAGE:
                     # A full page: X returns the newest first, so the
                     # author's oldest reply may be on a page not read

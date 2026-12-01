@@ -2,7 +2,8 @@
  * The author's own thread around the matched post, shown in the card's
  * "Original Post" box: the author's earlier posts above the post, their
  * follow-ups below it, so the founder sees what the reply responds to. The
- * plan and the draft were written with the same posts as context.
+ * plan and a written draft were given the same posts as context (an
+ * assembled draft is not: it sees only the plan).
  */
 
 import type { AuthorThread, ThreadPost } from '../api/client';

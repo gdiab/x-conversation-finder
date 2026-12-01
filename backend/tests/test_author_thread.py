@@ -613,6 +613,58 @@ async def test_a_full_page_of_direct_replies_marks_the_side_incomplete():
 
 
 @pytest.mark.asyncio
+async def test_a_billed_post_the_adapter_dropped_marks_the_side_incomplete():
+    async def lookup(post_id):
+        raise AssertionError("no lookup")
+
+    async def search(query, since_id, max_results):
+        return SearchResult(posts=[], newest_id=None, billable_reads=1)
+
+    root = dataclasses.replace(_matched(), in_reply_to_user_id=None, replied_to_id=None)
+    thread = await read_author_thread(root, lookup, search, max_earlier=5, max_later=5, max_chars=4000)
+    assert thread.later == [] and not thread.later_complete
+
+
+class RefusingSearchClient(ThreadXClient):
+    async def search_recent(self, query, since_id=None, max_results=10):
+        request = httpx.Request("GET", "https://api.twitter.com/2/tweets/search/recent")
+        raise httpx.HTTPStatusError("no", request=request, response=httpx.Response(400, request=request))
+
+
+@pytest.mark.asyncio
+async def test_a_search_x_refused_is_released_in_the_budget():
+    _store_matched_with_evidence()
+    await _env().run(XActivities(RefusingSearchClient()).fetch_author_thread,
+                     FetchAuthorThreadInput(post_id="3003", idempotency_key="k"))
+    # The 2 lookups stay; the refused search's 10 reads are released
+    assert get_today_budget()["x_reads"] == 2
+    assert _stored_thread().read_errors == ["later: HTTPStatusError"]
+
+
+@pytest.mark.asyncio
+async def test_the_length_setting_reaches_the_stored_thread_and_the_prompt(monkeypatch):
+    from backend.adapters.plain_reply_agent import THREAD_USE_PLAN, author_thread_for_prompt
+    from backend.config import get_settings
+
+    _store_matched_with_evidence()
+    monkeypatch.setenv("AUTHOR_THREAD_MAX_CHARS", str(len(SECOND_TEXT) + len(LATER_TEXT)))
+    get_settings.cache_clear()
+    try:
+        await _env().run(XActivities(ThreadXClient()).fetch_author_thread,
+                         FetchAuthorThreadInput(post_id="3003", idempotency_key="k"))
+    finally:
+        get_settings.cache_clear()
+    thread = _stored_thread()
+    # The nearest post on each side fits; the rest is left out and marked
+    assert [p.text for p in thread.earlier] == [SECOND_TEXT] and not thread.earlier_complete
+    assert [p.text for p in thread.later] == [LATER_TEXT] and not thread.later_complete
+    evidence = review_docs.load_doc(WORKFLOW_ID, "3003", review_docs.EVIDENCE_SLOT, Evidence)
+    block = author_thread_for_prompt(evidence, THREAD_USE_PLAN)
+    assert SECOND_TEXT in block and LATER_TEXT in block
+    assert ROOT_TEXT not in block and LAST_TEXT not in block
+
+
+@pytest.mark.asyncio
 async def test_a_budget_refusal_stores_the_thread_as_not_read(monkeypatch):
     _store_matched_with_evidence()
     monkeypatch.setenv("DAILY_POST_READ_CAP", "1")
