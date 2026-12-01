@@ -137,6 +137,18 @@ def _thread_post(post: Post) -> ThreadPost:
     return ThreadPost(id=post.id, text=post.text, created_at=post.created_at, url=post.url)
 
 
+class ThreadReadError(Exception):
+    """An X request of the thread read failed, or the X budget refused it.
+    The activity raises it from its metered calls, so that only these stop
+    a side (fatal=not ThreadReadError): a database error there fails the
+    attempt instead, and Temporal retries it. `type` names the cause (a
+    code-written type name, never X's message)."""
+
+    def __init__(self, cause: BaseException):
+        super().__init__(type(cause).__name__)
+        self.type = getattr(cause, "type", None) or type(cause).__name__
+
+
 def _error_type(error: BaseException) -> str:
     """A code-written name for a side's error (never X's message)."""
     return getattr(error, "type", None) or type(error).__name__
@@ -258,6 +270,10 @@ async def read_author_thread(
                 ]
                 if not replies:
                     break  # the thread ends here
+                if result.billable_reads >= FOLLOWUP_PAGE:
+                    # A full page: X returns the newest first, so the
+                    # author's oldest reply may be on a page not read
+                    thread.later_complete = False
                 current = min(replies, key=lambda p: _id_order(p.id))
                 seen.add(current.id)
                 later.append(_thread_post(current))

@@ -518,7 +518,7 @@ class XActivities:
         post's own removal) fails it; a database error fails the attempt and
         Temporal retries it (reading again, as every activity does).
         """
-        from backend.author_thread import read_author_thread
+        from backend.author_thread import ThreadReadError, read_author_thread
 
         info = activity.info()
         settings = get_settings()
@@ -561,7 +561,9 @@ class XActivities:
                 max_later=settings.author_thread_max_later,
                 max_chars=settings.author_thread_max_chars,
                 now=datetime.now(timezone.utc),
-                fatal=lambda e: isinstance(e, ApplicationError) and e.type == review_docs.POST_REMOVED_ERROR_TYPE,
+                # Only a failed or refused X request stops a side; anything
+                # else (PostRemoved, a database error) fails the attempt
+                fatal=lambda e: not isinstance(e, ThreadReadError),
             )
             thread.x_reads = billed[0]
             if thread.read_errors:
@@ -580,11 +582,16 @@ class XActivities:
         )
 
     async def _metered_x_call(self, info, settings, call_index, reserved_reads, call, billable):
-        """One paid X request of a multi-call activity: reserve, call, settle.
+        """One paid X request of fetch_author_thread: reserve, call, settle.
 
         The same rules as search_recent and lookup_post (issues #8, #17),
         keyed by call_index so each request of the attempt has its own
-        reservation."""
+        reservation. A budget refusal or a failed X request is raised as
+        ThreadReadError (it stops only its side of the thread); a database
+        error while reserving, releasing or settling is raised as it is, and
+        fails the attempt."""
+        from backend.author_thread import ThreadReadError
+
         keys = dict(
             workflow_id=info.workflow_id,
             workflow_run_id=info.workflow_run_id,
@@ -593,9 +600,12 @@ class XActivities:
             attempt=info.attempt,
             call_index=call_index,
         )
-        _, reservation_date = await asyncio.to_thread(
-            reserve_x_budget, reads_needed=reserved_reads, **keys
-        )
+        try:
+            _, reservation_date = await asyncio.to_thread(
+                reserve_x_budget, reads_needed=reserved_reads, **keys
+            )
+        except BudgetExceeded as e:
+            raise ThreadReadError(e) from e
         try:
             result = await call()
         except Exception as e:
@@ -606,7 +616,7 @@ class XActivities:
                     reservation_date=reservation_date,
                     **keys,
                 )
-            raise
+            raise ThreadReadError(e) from e
         await asyncio.to_thread(
             reconcile_x_reads,
             reserved_reads=reserved_reads,

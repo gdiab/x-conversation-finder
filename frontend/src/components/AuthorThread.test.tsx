@@ -85,7 +85,7 @@ describe('AuthorThread', () => {
   it('says when the thread could not be read', () => {
     render(<AuthorThreadNote thread={{ status: 'not_read', earlier: [], later: [], not_read_reason: 'BudgetExceeded' }} />);
     expect(screen.getByRole('note')).toHaveTextContent(
-      "The author's thread around this post was not read (BudgetExceeded): the plan and draft saw this post alone.",
+      "The author's thread around this post was not read (BudgetExceeded): the plan and draft were written without it.",
     );
   });
 

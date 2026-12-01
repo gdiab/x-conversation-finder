@@ -105,7 +105,7 @@ export function AuthorThreadNote({ thread }: { thread: AuthorThread | null | und
   const reason = thread.not_read_reason ? ` (${thread.not_read_reason})` : '';
   return (
     <div role="note" className="ev-note">
-      The author's thread around this post was not read{reason}: the plan and draft saw this post alone.
+      The author's thread around this post was not read{reason}: the plan and draft were written without it.
     </div>
   );
 }

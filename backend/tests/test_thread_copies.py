@@ -76,7 +76,10 @@ def source(tmp_path):
     lone = LONE
     cards = [
         # The matched post of the writer's thread, stored cut
-        _card("review:acme:3003", _post_dict(matched, text=CUT), DRAFTED, "2026-11-29T10:00:01"),
+        # (with a stale thread on its evidence: before.db must drop it)
+        _card("review:acme:3003", _post_dict(matched, text=CUT),
+              {**DRAFTED, "author_thread": {"status": "read", "earlier": [{"id": "x", "text": "stale"}]}},
+              "2026-11-29T10:00:01"),
         # A lone post: eligible, but sorted after the long and threaded one
         _card("review:acme:3101", _post_dict(lone), DRAFTED, "2026-11-29T10:00:00"),
         # Not drafted, and a watch without a product name: never sampled
@@ -148,6 +151,16 @@ async def test_a_gone_post_is_left_out_of_both_copies(source, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_an_invalid_read_price_is_refused(source, tmp_path):
+    for price in (0, -1, float("nan")):
+        with pytest.raises(ValueError):
+            await prepare_thread_copies(
+                source, tmp_path / "out", TOPICS, SETTINGS, _client(), SpendCap(1.0, 0.0, 0.0),
+                limit=5, cost_per_read=price, max_earlier=5, max_later=5, max_chars=4000,
+            )
+
+
+@pytest.mark.asyncio
 async def test_the_cap_refuses_a_read_that_could_pass_it(source, tmp_path):
     client = _client()
     with pytest.raises(SpendCapReached):
@@ -156,3 +169,5 @@ async def test_the_cap_refuses_a_read_that_could_pass_it(source, tmp_path):
             limit=5, cost_per_read=0.005, max_earlier=5, max_later=5, max_chars=4000,
         )
     assert client.lookups == [] and client.searches == []
+    # No pair is left behind for a stopped run, and no work copy
+    assert not any((tmp_path / "out" / n).exists() for n in ("before.db", "after.db", "source-copy.db"))

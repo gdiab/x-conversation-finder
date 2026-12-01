@@ -146,8 +146,10 @@ class Settings(BaseSettings):
     # most this many post lookups (1 read each) up the chain of self-replies.
     # Later posts: at most this many, one recent search per post down the
     # chain (X bills only the posts it returns). 0 reads none on that side.
-    # Worst case per Review: max_earlier + max_later reads ($0.05 at the
-    # defaults). max_chars: the thread's post text kept for the card and the
+    # Posts kept: at most max_earlier + max_later. X bills every post a
+    # search returns (up to 10, X's smallest page, though one is usually
+    # all there is), so the worst case is max_earlier + 10 * max_later reads
+    # (55, $0.275 at the defaults). max_chars: the thread's post text kept for the card and the
     # prompts, the posts nearest the matched post first.
     author_thread_enabled: bool = True
     author_thread_max_earlier: int = Field(default=5, ge=0, le=20)

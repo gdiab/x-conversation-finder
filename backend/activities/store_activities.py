@@ -265,6 +265,24 @@ def _redact_draft(draft: Dict[str, Any], materials: Any) -> Dict[str, Any]:
     return redacted
 
 
+def redact_plan_text(plan: Dict[str, Any], keep_target_point: bool) -> Dict[str, Any]:
+    """A copy of a stored reply plan without the text its model wrote: the
+    mention reason, a reply_type that is not one of the known values, and
+    the target point unless `keep_target_point` (code checked it is the
+    matched post's own text). The validation errors are code-written and
+    never echo model text."""
+    from backend.models.reply_plan import REPLY_TYPES
+
+    redacted = dict(plan)
+    keys = ("mention_product_reason",) if keep_target_point else ("target_point", "mention_product_reason")
+    for key in keys:
+        if redacted.get(key):
+            redacted[key] = POST_TEXT_REMOVED
+    if redacted.get("reply_type") and redacted["reply_type"] not in REPLY_TYPES:
+        redacted["reply_type"] = POST_TEXT_REMOVED
+    return redacted
+
+
 def redact_post_text_copies(evidence_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Return a copy of a card's evidence dict with every copy of the post text removed.
 
@@ -288,8 +306,6 @@ def redact_post_text_copies(evidence_data: Optional[Dict[str, Any]]) -> Dict[str
       as a whole; only the status stays, marked removed.
     Pure and deterministic (the workflow calls it from a query).
     """
-    from backend.models.reply_plan import REPLY_TYPES
-
     evidence_data = dict(evidence_data or {})
     for key in ("why_it_fits", "matched_topic"):
         if evidence_data.get(key):
@@ -317,13 +333,7 @@ def redact_post_text_copies(evidence_data: Optional[Dict[str, Any]]) -> Dict[str
         }
     reply_plan = evidence_data.get("reply_plan")
     if isinstance(reply_plan, dict):
-        redacted = dict(reply_plan)
-        for key in ("target_point", "mention_product_reason"):
-            if redacted.get(key):
-                redacted[key] = POST_TEXT_REMOVED
-        if redacted.get("reply_type") and redacted["reply_type"] not in REPLY_TYPES:
-            redacted["reply_type"] = POST_TEXT_REMOVED
-        evidence_data["reply_plan"] = redacted
+        evidence_data["reply_plan"] = redact_plan_text(reply_plan, keep_target_point=False)
     if isinstance(evidence_data.get("draft"), dict):
         draft = _redact_draft(evidence_data["draft"], evidence_data.get("founder_materials"))
         if passages_unverified and draft.get("text"):
@@ -1105,14 +1115,10 @@ def drop_thread_posts(evidence_data: Any, removed_ids: Any) -> Optional[Dict[str
     result = {**evidence_data, "author_thread": changed}
     plan = result.get("reply_plan")
     if isinstance(plan, dict):
-        plan = dict(plan)
-        if plan.get("mention_product_reason"):
-            plan["mention_product_reason"] = POST_TEXT_REMOVED
         # Code checked the target point against the matched post only when
-        # the plan passed; a rejected plan's target point may quote the thread
-        if result.get("reply_plan_errors") and plan.get("target_point"):
-            plan["target_point"] = POST_TEXT_REMOVED
-        result["reply_plan"] = plan
+        # the plan passed; a rejected plan's target point, like its other
+        # model text, may quote the thread
+        result["reply_plan"] = redact_plan_text(plan, keep_target_point=not result.get("reply_plan_errors"))
     if isinstance(result.get("draft"), dict):
         result["draft"] = _redact_draft(result["draft"], result.get("founder_materials"))
     if result.get("skip_reason"):

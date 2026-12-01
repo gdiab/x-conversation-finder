@@ -27,6 +27,7 @@ ledger (that is in the app's database, which this never writes).
 """
 
 import json
+import math
 import re
 import sqlite3
 from collections import Counter
@@ -211,10 +212,28 @@ async def prepare_thread_copies(
 ) -> Dict[str, Any]:
     """Write out_dir/before.db and out_dir/after.db (see the module
     docstring) and return a summary with counts only (no text)."""
+    if not (isinstance(cost_per_read, (int, float)) and math.isfinite(cost_per_read) and cost_per_read > 0):
+        raise ValueError("the X read price must be a finite number above 0")
+    work = out_dir / "source-copy.db"
+    for stale in ("before.db", "after.db"):
+        # A run that stops (the cap) must not leave an earlier pair behind
+        # to be mistaken for its result
+        (out_dir / stale).unlink(missing_ok=True)
+    copy_database(source, work)
+    try:
+        return await _prepare(
+            work, out_dir, review_topics, settings_by_key, x_client, cap, limit=limit,
+            cost_per_read=cost_per_read, max_earlier=max_earlier, max_later=max_later,
+            max_chars=max_chars, now=now,
+        )
+    finally:
+        work.unlink(missing_ok=True)
+
+
+async def _prepare(work, out_dir, review_topics, settings_by_key, x_client, cap, *, limit, cost_per_read,
+                   max_earlier, max_later, max_chars, now):
     from backend.author_thread import read_author_thread
 
-    work = out_dir / "source-copy.db"
-    copy_database(source, work)
     chosen, skipped = select_cards(work, review_topics, settings_by_key, limit)
 
     conn = _connect_read_only(work)
@@ -283,9 +302,13 @@ async def prepare_thread_copies(
         after_rows[workflow_id] = (new_post, new_evidence)
 
     prepared = list(after_rows)
-    _write_copy(work, out_dir / "before.db", prepared, lambda wid: rows[wid])
+    def before_row(workflow_id):
+        post, evidence = rows[workflow_id]
+        # Before: the stored text and no thread, as on main
+        return post, {k: v for k, v in evidence.items() if k != "author_thread"}
+
+    _write_copy(work, out_dir / "before.db", prepared, before_row)
     _write_copy(work, out_dir / "after.db", prepared, lambda wid: after_rows[wid])
-    work.unlink()
 
     threads = [s["thread"] for s in per_card.values() if s.get("outcome") == "prepared"]
     return {
