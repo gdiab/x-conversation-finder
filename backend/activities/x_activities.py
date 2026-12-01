@@ -9,7 +9,7 @@ import httpx
 from temporalio import activity
 
 from backend.models import Evidence, Post
-from backend.models.evidence import THREAD_NOT_READ, AuthorThread
+from backend.models.evidence import THREAD_OFF, AuthorThread
 from backend.models.summaries import AuthorThreadSummary, PostLookup
 from backend.ports import SearchResult, XClientPort
 from backend import review_docs
@@ -151,15 +151,10 @@ def _is_by_account(post: Post, account: str) -> Optional[bool]:
 
 @dataclass
 class FetchAuthorThreadInput:
-    """Input for fetch_author_thread (a Review started with only a post id).
-
-    max_attempts: the activity's retry limit, so its last attempt can record
-    the thread as not read instead of failing the Review.
-    """
+    """Input for fetch_author_thread (a Review started with only a post id)."""
 
     post_id: str
     idempotency_key: str
-    max_attempts: int = 1
 
 
 @dataclass
@@ -514,10 +509,14 @@ class XActivities:
         returned; a request X refused, or that found the post gone, is
         released. A post whose removal is recorded is gone without a read.
 
-        The Review drafts with or without the thread: when the budget
-        refuses a read, or the last attempt fails, the thread is stored as
-        THREAD_NOT_READ with the error's type, and the activity succeeds.
-        Only PostRemoved (the target post's own removal) fails it.
+        The Review drafts with or without the thread. An X error or a budget
+        refusal stops only the side it happens on (backend/author_thread.py):
+        that side keeps what it read and is marked incomplete, the other side
+        is still read, and the activity succeeds without a retry, so no read
+        is paid twice. A thread with nothing read is stored as
+        THREAD_NOT_READ with the error's type. Only PostRemoved (the target
+        post's own removal) fails it; a database error fails the attempt and
+        Temporal retries it (reading again, as every activity does).
         """
         from backend.author_thread import read_author_thread
 
@@ -527,7 +526,7 @@ class XActivities:
         what = "not reading its thread"
         post = await asyncio.to_thread(review_docs.load_post, input.post_id, what)
         if not settings.author_thread_enabled:
-            thread = AuthorThread(status=THREAD_NOT_READ, not_read_reason="Disabled")
+            thread = AuthorThread(status=THREAD_OFF)
         else:
             call_indexes = iter(range(1, 1000))
             billed = [0]
@@ -554,29 +553,19 @@ class XActivities:
                 # thread is stored (_store_author_thread), which marks its side
                 return result
 
-            try:
-                thread = await read_author_thread(
-                    post,
-                    lookup,
-                    search,
-                    max_earlier=settings.author_thread_max_earlier,
-                    followup_page=self._x_client.billable_max_results(settings.author_thread_followup_page),
-                    now=datetime.now(timezone.utc),
-                )
-                thread.x_reads = billed[0]
-            except Exception as e:
-                if isinstance(e, ApplicationError) and e.type == review_docs.POST_REMOVED_ERROR_TYPE:
-                    raise
-                final = (
-                    info.attempt >= input.max_attempts
-                    or isinstance(e, BudgetExceeded)
-                    or (isinstance(e, ApplicationError) and e.non_retryable)
-                )
-                if not final:
-                    raise
-                reason = e.type if isinstance(e, ApplicationError) and e.type else type(e).__name__
-                activity.logger.warning(f"Author thread of post {post.id} not read: {reason}")
-                thread = AuthorThread(status=THREAD_NOT_READ, not_read_reason=reason, x_reads=billed[0])
+            thread = await read_author_thread(
+                post,
+                lookup,
+                search,
+                max_earlier=settings.author_thread_max_earlier,
+                max_later=settings.author_thread_max_later,
+                max_chars=settings.author_thread_max_chars,
+                now=datetime.now(timezone.utc),
+                fatal=lambda e: isinstance(e, ApplicationError) and e.type == review_docs.POST_REMOVED_ERROR_TYPE,
+            )
+            thread.x_reads = billed[0]
+            if thread.read_errors:
+                activity.logger.warning(f"Author thread of post {post.id} read in part: {thread.read_errors}")
 
         await asyncio.to_thread(_store_author_thread, workflow_id, post.id, thread, what)
         activity.logger.info(

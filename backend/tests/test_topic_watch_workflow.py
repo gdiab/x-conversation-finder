@@ -68,8 +68,8 @@ async def test_topic_watch_searches_before_first_sleep(make_topic_watch_input, r
 
         async def search_recent(self, query, *args, **kwargs):
             # The watch's searches only: a Review's author-thread search
-            # (conversation_id:...) is not one
-            if not query.startswith("conversation_id:"):
+            # (in_reply_to_tweet_id:...) is not one
+            if not query.startswith("in_reply_to_tweet_id:"):
                 self.search_calls += 1
             return await super().search_recent(query, *args, **kwargs)
 

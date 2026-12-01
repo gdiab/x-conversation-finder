@@ -156,6 +156,7 @@ with workflow.unsafe.imports_passed_through():
         CardRef,
     )
     from backend.config.confidence import CONFIDENCE_THRESHOLD
+    from backend.author_thread import DEFAULT_AUTHOR_THREAD_TIMEOUT_SEC, thread_step_timeout_sec
     # issue #23: text kept out of history
     from backend.models.summaries import (
         AuthorThreadSummary,
@@ -187,6 +188,10 @@ class ReviewConfig:
     followup_delay_seconds: Optional[int] = None  # Override for E2E testing
     activity_max_attempts: int = 3
     review_timeout_hours: int = 48
+    # fetch_author_thread's start-to-close timeout, sized from its X call
+    # count (backend.author_thread.thread_step_timeout_sec). A watch started
+    # before the field gives its Reviews the default caps' value.
+    author_thread_timeout_sec: int = DEFAULT_AUTHOR_THREAD_TIMEOUT_SEC
     
     @staticmethod
     def from_settings(settings):
@@ -200,6 +205,9 @@ class ReviewConfig:
             followup_delay_seconds=settings.followup_delay_seconds,
             activity_max_attempts=settings.activity_max_attempts,
             review_timeout_hours=settings.review_timeout_hours,
+            author_thread_timeout_sec=thread_step_timeout_sec(
+                settings.author_thread_max_earlier, settings.author_thread_max_later
+            ),
         )
 
 
@@ -822,6 +830,9 @@ class ReviewWorkflow:
             if not await self._research_text_free(workflow_id):
                 return False
             if workflow.patched(AUTHOR_THREAD_PATCH_ID):
+                # A query-only state, no command: histories without the
+                # patch never reach it
+                self._stage = "reading_thread"
                 await self._read_author_thread()
             self._stage = "planning"
             if not await self._plan_text_free(workflow_id):
@@ -891,9 +902,9 @@ class ReviewWorkflow:
                 FetchAuthorThreadInput(
                     post_id=input.post_id,
                     idempotency_key=f"{input.post_id}:author_thread",
-                    max_attempts=input.config.activity_max_attempts,
                 ),
-                start_to_close_timeout=timedelta(seconds=input.config.activity_timeout_long_sec),
+                # Up to max_earlier + max_later + 1 sequential X calls
+                start_to_close_timeout=timedelta(seconds=input.config.author_thread_timeout_sec),
                 retry_policy=RetryPolicy(maximum_attempts=input.config.activity_max_attempts),
                 result_type=AuthorThreadSummary,
             )

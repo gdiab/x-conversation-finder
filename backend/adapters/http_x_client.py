@@ -13,6 +13,7 @@ from temporalio.exceptions import ApplicationError
 
 from backend.ports import SearchResult, XClientPort
 from backend.models import Post, Author
+from backend.author_thread import X_REQUEST_TIMEOUT_SEC
 
 _VALID_POST_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -168,7 +169,7 @@ class HttpXClient(XClientPort):
                 f"{self.base_url}/tweets/search/recent",
                 headers=self._get_headers(),
                 params=params,
-                timeout=30.0,
+                timeout=float(X_REQUEST_TIMEOUT_SEC),
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
@@ -278,7 +279,7 @@ class HttpXClient(XClientPort):
                 f"{self.base_url}/tweets/{safe_post_id}",
                 headers=self._get_headers(),
                 params=params,
-                timeout=30.0,
+                timeout=float(X_REQUEST_TIMEOUT_SEC),
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as e:

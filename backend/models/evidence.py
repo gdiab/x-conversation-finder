@@ -138,6 +138,7 @@ class ReplyFit:
 THREAD_READ = "read"  # the author's posts around this one were read (maybe none found)
 THREAD_NOT_IN_THREAD = "not_in_thread"  # nothing suggests a thread by the author: no X read
 THREAD_NOT_READ = "not_read"  # the read failed or the X budget refused it; drafted without
+THREAD_OFF = "off"  # AUTHOR_THREAD_ENABLED=false: not looked for, no X read; the card shows nothing
 
 
 @dataclass
@@ -169,12 +170,17 @@ class AuthorThread:
     status: str = THREAD_NOT_IN_THREAD
     earlier: List[ThreadPost] = field(default_factory=list)
     later: List[ThreadPost] = field(default_factory=list)
-    # False when the thread goes on past what was read: the cap stopped the
-    # walk, a post up the chain is gone, or the follow-up page was full
+    # False when the thread may go on past what was kept: a cap stopped the
+    # walk, a post up the chain is gone, an X error or budget refusal
+    # stopped the side, the post is older than recent search's window, or
+    # the prompt budget left posts out
     earlier_complete: bool = True
     later_complete: bool = True
     # THREAD_NOT_READ: the error's type name (code-written, never X's message)
     not_read_reason: Optional[str] = None
+    # "earlier: <type>" / "later: <type>" for each side an error stopped
+    # (code-written type names only)
+    read_errors: List[str] = field(default_factory=list)
     x_reads: int = 0  # posts X returned (and billed) for this thread
     rule_version: str = ""
 # --- end author thread block ---

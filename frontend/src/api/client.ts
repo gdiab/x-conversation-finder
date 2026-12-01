@@ -25,6 +25,7 @@ export interface ThreadPost {
 //   read          - the author's posts around this one were read (maybe none)
 //   not_in_thread - nothing suggested a thread by the author; nothing was read
 //   not_read      - the read failed or the X budget refused it
+//   off           - AUTHOR_THREAD_ENABLED=false: not looked for; the card shows nothing
 export interface AuthorThread {
   status: string;
   earlier: ThreadPost[];
@@ -32,6 +33,8 @@ export interface AuthorThread {
   earlier_complete?: boolean;
   later_complete?: boolean;
   not_read_reason?: string | null;
+  // "earlier: <type>" / "later: <type>" for a side an X error stopped
+  read_errors?: string[];
   x_reads?: number;
   // Set when the post was removed: the thread's posts went with it
   text_removed?: boolean;

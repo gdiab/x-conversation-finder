@@ -143,13 +143,16 @@ class Settings(BaseSettings):
     
     # The author's thread around a post (backend/author_thread.py), read
     # once per Review after research and before the plan. Earlier posts: at
-    # most this many post lookups (1 read each) up the chain of self-replies;
-    # 0 reads none. Follow-ups: one recent search of this page size (X takes
-    # 10-100 and bills only the posts it returns). Worst case per Review and
-    # attempt: max_earlier + followup_page reads ($0.075 at the defaults).
+    # most this many post lookups (1 read each) up the chain of self-replies.
+    # Later posts: at most this many, one recent search per post down the
+    # chain (X bills only the posts it returns). 0 reads none on that side.
+    # Worst case per Review: max_earlier + max_later reads ($0.05 at the
+    # defaults). max_chars: the thread's post text kept for the card and the
+    # prompts, the posts nearest the matched post first.
     author_thread_enabled: bool = True
     author_thread_max_earlier: int = Field(default=5, ge=0, le=20)
-    author_thread_followup_page: int = Field(default=10, ge=10, le=100)
+    author_thread_max_later: int = Field(default=5, ge=0, le=20)
+    author_thread_max_chars: int = Field(default=4000, ge=0, le=50000)
 
     # Daily read cap (ADR-0005: target ~300 posts/day across topics)
     # Set 2026-11-21: Cost is $0.005/post, so 300 posts = $1.50/day

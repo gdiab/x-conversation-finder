@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { AuthorThread } from '../api/client';
-import { AuthorThreadNote, AuthorThreadPosts, threadSummary } from './AuthorThread';
+import { AuthorThreadNote, AuthorThreadPosts, threadShown, threadSummary } from './AuthorThread';
 import { ReviewCard } from './ReviewCard';
 import { makeCard, makeEvidence } from '../test/fixtures';
 
@@ -87,6 +87,14 @@ describe('AuthorThread', () => {
     expect(screen.getByRole('note')).toHaveTextContent(
       "The author's thread around this post was not read (BudgetExceeded): the plan and draft saw this post alone.",
     );
+  });
+
+  it('shows nothing when the thread step is turned off', () => {
+    const off = { status: 'off', earlier: [], later: [] };
+    const { container } = render(<AuthorThreadNote thread={off} />);
+    expect(container).toBeEmptyDOMElement();
+    expect(threadShown(off)).toBe(false);
+    expect(threadSummary(off)).toBe('');
   });
 
   it('links a thread post only to X over https', () => {

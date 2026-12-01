@@ -6,6 +6,7 @@ This is the baseline for ADR-0006 evaluation.
 """
 
 import json
+import re
 from typing import Any, List, Optional
 
 from openai import AsyncOpenAI
@@ -100,35 +101,55 @@ BRIEF_START = "<<<BRIEF"
 BRIEF_END = "BRIEF>>>"
 
 
-def post_text_in_block(post_text: str) -> str:
-    """The post text as it stands between POST_START and POST_END.
-
-    The post is untrusted: any copy of the two delimiter tokens is deleted,
-    repeating until none is left, so the post cannot close its block or open
-    another (a deletion that re-forms a token is repeated). A post without
-    them (none of the 401 posts stored on 2026-11-29 has one) is unchanged,
-    so its prompt is the same as before this guard. The wording around the
-    post is deliberately left alone: in the research eval for PR #55, every
-    added sentence there, and per-call random markers alone, went with more
-    vendor_post skips than two runs of the unchanged prompt.
-    """
-    text = post_text
-    while POST_START in text or POST_END in text:
-        text = text.replace(POST_START, "").replace(POST_END, "")
-    return text
-
-
 _BLOCK_MARKERS = (POST_START, POST_END, THREAD_START, THREAD_END)
 
 
-def thread_text_in_block(text: str) -> str:
-    """A thread post's text as it stands in the thread block: untrusted like
-    the post, so every copy of the post and thread delimiters is deleted,
-    repeating until none is left (as post_text_in_block)."""
+def _without_markers(text: str) -> str:
+    """Delete every copy of the post and thread delimiters, repeating until
+    none is left (a deletion that re-forms a token is repeated)."""
     while any(marker in text for marker in _BLOCK_MARKERS):
         for marker in _BLOCK_MARKERS:
             text = text.replace(marker, "")
     return text
+
+
+def post_text_in_block(post_text: str) -> str:
+    """The post text as it stands between POST_START and POST_END.
+
+    The post is untrusted: any copy of the post and thread delimiter tokens
+    is deleted, repeating until none is left, so the post can neither close
+    its block nor imitate a thread block. A post without them (none of the
+    401 posts stored on 2026-11-29 has one) is unchanged, so its prompt is
+    the same as before this guard. The wording around the post is
+    deliberately left alone: in the research eval for PR #55, every added
+    sentence there, and per-call random markers alone, went with more
+    vendor_post skips than two runs of the unchanged prompt.
+    """
+    return _without_markers(post_text)
+
+
+# The line labels of the thread block (author_thread_for_prompt). A thread
+# post's text could imitate them to fake the block's layout (pass itself off
+# as the post being replied to), so any copy in a thread post is deleted,
+# without regard to case or spacing inside the brackets.
+_THREAD_LABEL = re.compile(
+    r"\[\s*(?:the\s+post\s+being\s+replied\s+to"
+    r"|(?:before|after)\s+the\s+post\s*,\s*\d+"
+    r"|earlier\s+posts\s+of\s+the\s+thread\s+were\s+not\s+read"
+    r"|later\s+posts\s+of\s+the\s+thread\s+may\s+not\s+all\s+be\s+here)\s*\]",
+    re.IGNORECASE,
+)
+
+
+def thread_text_in_block(text: str) -> str:
+    """A thread post's text as it stands in the thread block: untrusted like
+    the post, so every copy of the post and thread delimiters and of the
+    block's line labels is deleted, repeating until none is left."""
+    while True:
+        cleaned = _THREAD_LABEL.sub("", _without_markers(text))
+        if cleaned == text:
+            return text
+        text = cleaned
 
 
 # What each prompt says about the thread (only prompts of a post with one)
@@ -140,11 +161,9 @@ THREAD_USE_DRAFT = (
     "Use it to understand what the post means and what it responds to. Reply to the post above,\n"
     "not to the other posts of the thread, and do not quote them."
 )
-# The assembled drafter is not shown the post itself, only the plan
-THREAD_USE_ASSEMBLED = (
-    "Use it to understand what the post means and what it responds to, and choose for the\n"
-    "post the plan names."
-)
+# The assembled drafter gets no thread: it is not shown the post itself
+# (only the plan, which read the thread, and why the post fits), so its
+# prompt stays as on main
 
 
 def author_thread_for_prompt(evidence: Optional[Evidence], use: str) -> str:
@@ -749,7 +768,7 @@ Composition rules:
   results, a short opener otherwise, or no lead-in at all.
 {closer_rule}
 
-Why this post fits: {evidence.why_it_fits}{author_thread_for_prompt(evidence, THREAD_USE_ASSEMBLED)}
+Why this post fits: {evidence.why_it_fits}
 
 Founder Materials (selectable sentences, numbered):
 {materials_text}
