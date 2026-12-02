@@ -792,6 +792,7 @@ async def start_watch(request: StartWatchRequest):
 
 WATCH_FAILED_LIST_DAYS = 7
 WATCH_STATUS_QUERY_TIMEOUT_SEC = 5.0
+WATCH_LIST_PAGE_SIZE = 100
 
 
 def watch_account_and_topic(workflow_id: str) -> tuple[str, str]:
@@ -855,7 +856,8 @@ async def list_watches():
     newest = {}
     try:
         async for wf in temporal_client.list_workflows(
-            f'WorkflowType="TopicWatch" AND (ExecutionStatus="Running" OR CloseTime > "{since}")'
+            f'WorkflowType="TopicWatch" AND (ExecutionStatus="Running" OR CloseTime > "{since}")',
+            page_size=WATCH_LIST_PAGE_SIZE,
         ):
             kept = newest.get(wf.id)
             newest[wf.id] = wf if kept is None else _newer_run(kept, wf)

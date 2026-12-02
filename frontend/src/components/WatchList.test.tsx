@@ -144,4 +144,17 @@ describe('WatchList', () => {
     expect(screen.getByRole('listitem', { name: /flaky \(founder\)/ })).toBeInTheDocument();
     expect(screen.queryByText('No watches are running.')).not.toBeInTheDocument();
   });
+
+  it('loads again when the tab becomes visible', async () => {
+    listMock.mockResolvedValueOnce(listOf(watch()));
+    listMock.mockResolvedValueOnce(listOf(watch(), failing(3, true)));
+    render(<WatchList />);
+    expect(await row(/agents \(founder\)/)).toBeInTheDocument();
+
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(await row(/flaky \(founder\)/)).toBeInTheDocument();
+    expect(listMock).toHaveBeenCalledTimes(2);
+  });
 });

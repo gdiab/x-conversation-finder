@@ -661,14 +661,78 @@ async def test_a_failure_after_a_stopped_run_is_listed(watches_http):
     assert [w["state"] for w in by_id["watch:acct:topic"]] == ["failed"]
 
 
+async def _wait_for(predicate, timeout=20.0):
+    """Visibility is eventually consistent: poll until `predicate()` holds."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        result = await predicate()
+        if result:
+            return result
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("visibility did not catch up")
+        await asyncio.sleep(0.2)
+
+
 @pytest.mark.asyncio
-async def test_the_watch_list_reads_every_page(watches_http):
-    """No cap: 250 running watches are all listed."""
-    day = NOW - timedelta(days=1)
-    executions = [_execution(f"watch:acct:t{i}", f"r{i}", RUNNING, day) for i in range(250)]
-    fake = FakeTemporal(executions, {f"r{i}": _status_answer(0) for i in range(250)})
-    body, _ = await _list(watches_http, fake)
-    assert len(body["watches"]) == 250
+async def test_the_watch_list_against_a_real_visibility_store(make_topic_watch_input, watches_http, monkeypatch):
+    """Codex review round 2: the fake above returns every row whatever the
+    query and has no pages. Here a local Temporal dev server (in memory, its
+    own port; the CLI on PATH if there is one, otherwise the SDK downloads
+    it) answers the API's real query, two rows per page:
+    - a watch that failed, was restarted and then stopped is not listed;
+    - a watch whose only run failed is listed as failed;
+    - three running watches (more than one page) are all listed."""
+    import shutil
+    import uuid
+
+    monkeypatch.setattr(api, "WATCH_LIST_PAGE_SIZE", 2)
+    prefix = f"watch:acct:{uuid.uuid4().hex[:8]}"
+
+    @activity.defn(name="search_recent")
+    async def search(input: SearchRecentInput) -> SearchRecentOutput:
+        # the topic is in the key: "... fails" topics fail, "fails again" does not
+        if "fails" in input.idempotency_key and "again" not in input.idempotency_key:
+            raise ApplicationError("Client error '401'", 401, type=X_HTTP_STATUS_ERROR_TYPE)
+        return SearchRecentOutput(posts=[], newest_id="5001", cost_usd=0.0)
+
+    async with await WorkflowEnvironment.start_local(dev_server_existing_path=shutil.which("temporal")) as env:
+        async with Worker(env.client, task_queue="visibility", workflows=[TopicWatchWorkflow], activities=[search]):
+            async def run(topic, **overrides):
+                return await env.client.start_workflow(
+                    TopicWatchWorkflow.run, make_topic_watch_input(topic=topic, config=_config(), **overrides),
+                    id=f"{prefix}:{topic}", task_queue="visibility",
+                )
+
+            # failed, then restarted (the restart's search succeeds), then stopped
+            first = await run("fails")
+            with pytest.raises(WorkflowFailureError):
+                await first.result()
+            # same workflow id; its topic (and so its search key) differs
+            again = await env.client.start_workflow(
+                TopicWatchWorkflow.run, make_topic_watch_input(topic="fails again", config=_config()),
+                id=f"{prefix}:fails", task_queue="visibility",
+            )
+            await again.signal("stop")
+            assert await again.result() == "stopped"
+            # failed and not restarted
+            dead = await run("dead fails")
+            with pytest.raises(WorkflowFailureError):
+                await dead.result()
+            running = [await run(f"r{i}") for i in range(3)]
+
+            async def listed():
+                async with watches_http(env.client) as http:
+                    body = (await http.get("/api/watches")).json()
+                ours = {w["workflow_id"]: w for w in body["watches"] if w["workflow_id"].startswith(prefix)}
+                done = len([w for w in ours.values() if w["state"] == "running" and w["status"]]) == 3
+                return ours if done and f"{prefix}:dead fails" in ours else None
+
+            ours = await _wait_for(listed)
+            assert f"{prefix}:fails" not in ours
+            assert ours[f"{prefix}:dead fails"]["state"] == "failed"
+            assert sorted(k for k, w in ours.items() if w["state"] == "running") == [f"{prefix}:r{i}" for i in range(3)]
+            for handle in running:
+                await handle.signal("stop")
 
 
 @pytest.mark.asyncio

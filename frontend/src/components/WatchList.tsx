@@ -98,7 +98,15 @@ export function WatchList({ refreshKey = 0 }: { refreshKey?: number }) {
     const interval = setInterval(() => {
       if (document.visibilityState !== 'hidden') load();
     }, REFRESH_MS);
-    return () => clearInterval(interval);
+    // back on the tab: show the current health, not the one from before
+    const onVisible = () => {
+      if (document.visibilityState !== 'hidden') load();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, []);
 
   useEffect(() => {
