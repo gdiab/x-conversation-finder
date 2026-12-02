@@ -19,6 +19,11 @@ The classification reads the failure the `search_recent` activity reports:
   adapter.
 - An activity timeout arrives as temporalio's TimeoutError.
 
+The same classes decide which failed attempts `search_recent` retries
+within one poll (`retry_search_attempt` in backend/activities/x_activities.py):
+it retries only the transient ones, except a rate limit, and no more than
+SEARCH_MAX_BILLED_ATTEMPTS attempts that may have cost X reads.
+
 Pure functions of the failure, so the workflow may call them on replay.
 """
 
@@ -61,6 +66,21 @@ NOT_TRANSIENT_TRANSPORT_ERROR_TYPES = frozenset({
 # The HTTP adapter's 429 (backend/adapters/http_x_client.py)
 RATE_LIMIT_ERROR_TYPE = "RateLimitError"
 
+# search_recent stops retrying once this many attempts of one search may
+# have cost X reads (budget.count_possibly_billed_x_attempts). 3 is the
+# attempt count before the search's longer retry policy, so the worst case
+# a poll can reserve against the daily caps is unchanged: 3 × max_results
+# reads. Attempts whose request never reached X (a DNS or connection
+# failure) or that X refused (4xx) hold nothing and do not count.
+SEARCH_MAX_BILLED_ATTEMPTS = 3
+
+# The ApplicationError type search_recent raises when an attempt starts
+# after SEARCH_MAX_BILLED_ATTEMPTS earlier attempts that may have cost X
+# reads ended in a way the activity could not report itself (they timed
+# out or the worker stopped). The watch treats it as transient: the next
+# poll searches again.
+SEARCH_RETRIES_STOPPED_TYPE = "SearchRetriesStopped"
+
 # X statuses a later poll can succeed after: request timeout, rate limit and
 # any server error. Other statuses (400 malformed query, 401/403 auth, 404)
 # fail the watch.
@@ -99,7 +119,10 @@ def is_transient_search_error(error: BaseException) -> bool:
         return True
     if not isinstance(cause, ApplicationError):
         return False
-    if cause.type in TRANSIENT_TRANSPORT_ERROR_TYPES or cause.type == RATE_LIMIT_ERROR_TYPE:
+    if cause.type in TRANSIENT_TRANSPORT_ERROR_TYPES or cause.type in (
+        RATE_LIMIT_ERROR_TYPE,
+        SEARCH_RETRIES_STOPPED_TYPE,
+    ):
         return True
     status = x_status_of(cause)
     return status is not None and is_transient_x_status(status)

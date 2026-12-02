@@ -156,7 +156,9 @@ def _request():
 
 
 def _config(**overrides):
-    values = dict(poll_interval_hours=1, activity_timeout_medium_sec=10, activity_max_attempts=1)
+    # One attempt per search: these tests are about what the watch does with
+    # a failed search. The search's retries are in test_search_retry_policy.py.
+    values = dict(poll_interval_hours=1, activity_timeout_medium_sec=10, search_max_attempts=1)
     values.update(overrides)
     return TopicWatchConfig(**values)
 
@@ -245,7 +247,8 @@ async def test_a_transient_failure_is_recorded_and_the_next_poll_searches(make_t
 
 @pytest.mark.asyncio
 async def test_the_live_failure_retries_its_attempts_then_continues(make_topic_watch_input):
-    """As in the live watch: 3 attempts, each a DNS ConnectError."""
+    """As in the live watch on main: 3 attempts, each a DNS ConnectError
+    (the default policy now makes 6, test_search_retry_policy.py)."""
     calls = []
 
     # every attempt of the first search fails, not just the first
@@ -263,7 +266,7 @@ async def test_the_live_failure_retries_its_attempts_then_continues(make_topic_w
         async with Worker(env.client, task_queue="live-shape", workflows=[TopicWatchWorkflow], activities=[search_recent]):
             handle = await _start(
                 env, "live-shape", "watch:test:live_shape", make_topic_watch_input,
-                config=_config(activity_max_attempts=3),
+                config=_config(search_max_attempts=3),
             )
             await env.sleep(timedelta(minutes=10))
             status = await _status(handle)
@@ -502,7 +505,9 @@ async def test_the_activity_reports_x_status_for_the_watch(monkeypatch, status, 
             activities.search_recent, SearchRecentInput(query="synthetic", max_results=10, idempotency_key="k")
         )
     error = excinfo.value
-    assert not error.non_retryable  # retries unchanged
+    # retried within the poll only when transient, and never on a rate
+    # limit (test_search_retry_policy.py)
+    assert error.non_retryable is (not transient or status == 429)
     if status != 429:
         assert error.type == X_HTTP_STATUS_ERROR_TYPE and error.details == (status,)
         assert isinstance(error.__cause__, httpx.HTTPStatusError)

@@ -541,6 +541,37 @@ def reconcile_x_reads(
         db.close()
 
 
+def count_possibly_billed_x_attempts(
+    workflow_id: str,
+    workflow_run_id: str,
+    activity_id: str,
+) -> int:
+    """How many attempts of one activity hold X reads that may have been
+    billed: every X reservation of the activity (any attempt, any UTC day)
+    except those released or settled to zero reads, because X returned no
+    post. An open reservation (a 5xx, a read timeout, an attempt that timed
+    out or crashed) counts, and so does one settled to the posts X returned.
+
+    search_recent reads it to stop retrying once a search has paid, or may
+    have paid, as many times as it could before its longer retry policy
+    (SEARCH_MAX_BILLED_ATTEMPTS)."""
+    db = get_db()
+    try:
+        row = db.execute(
+            text(
+                "SELECT COUNT(*) FROM budget_reservations r "
+                "WHERE r.workflow_id = :workflow_id AND r.workflow_run_id = :run_id "
+                "AND r.activity_id = :activity_id AND r.budget_type = 'x_reads' "
+                "AND NOT EXISTS (SELECT 1 FROM budget_reconciliations c "
+                "WHERE c.reconciliation_key = r.reservation_key AND c.actual_amount = 0)"
+            ),
+            {"workflow_id": workflow_id, "run_id": workflow_run_id, "activity_id": activity_id},
+        ).scalar()
+        return int(row or 0)
+    finally:
+        db.close()
+
+
 def release_x_reservation(
     reserved_reads: int,
     reservation_date: str,

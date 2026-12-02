@@ -49,8 +49,31 @@ class TopicWatchConfig:
     """Workflow config passed through input for determinism."""
     poll_interval_hours: int = 3
     activity_timeout_medium_sec: int = 30
+    # No longer read by the watch: the search has its own retry policy
+    # (search_* below). Kept so inputs recorded with it decode.
     activity_max_attempts: int = 3
     allow_sub_floor_poll: bool = False  # S-3: Allow poll_interval_hours < 1 (test-only)
+    # The search's retry policy. It rides out a laptop waking up or a Wi-Fi
+    # reconnect: retries wait 5, 10, 20, 40 and 60 s (2 min 15 s in all)
+    # before the watch gives up on this poll. Inputs recorded before these
+    # fields existed decode to these defaults, so a running watch gets the
+    # policy at its next search; replay does not compare retry policies
+    # (test_search_retry_policy.py). Each attempt is still bounded by
+    # activity_timeout_medium_sec, and search_recent stops retrying a
+    # permanent error, a rate limit, or after SEARCH_MAX_BILLED_ATTEMPTS
+    # attempts that may have cost X reads.
+    search_max_attempts: int = 6
+    search_initial_retry_interval_sec: float = 5.0
+    search_retry_backoff_coefficient: float = 2.0
+    search_max_retry_interval_sec: float = 60.0
+
+    def search_retry_policy(self) -> RetryPolicy:
+        return RetryPolicy(
+            initial_interval=timedelta(seconds=self.search_initial_retry_interval_sec),
+            backoff_coefficient=self.search_retry_backoff_coefficient,
+            maximum_interval=timedelta(seconds=self.search_max_retry_interval_sec),
+            maximum_attempts=self.search_max_attempts,
+        )
 
 
 @dataclass
@@ -186,8 +209,12 @@ class TopicWatchWorkflow:
                         # issue #23: the activity stores the posts and returns their ids
                         store_posts=True,
                     ),
+                    # No schedule-to-close timeout: maximum attempts bound
+                    # the retries, and a deadline would expire while the
+                    # laptop sleeps between attempts and lose the poll
+                    # that the retries are there to save.
                     start_to_close_timeout=timedelta(seconds=input.config.activity_timeout_medium_sec),
-                    retry_policy=RetryPolicy(maximum_attempts=input.config.activity_max_attempts),
+                    retry_policy=input.config.search_retry_policy(),
                     result_type=SearchRecentOutput,
                 )
                 # A search that returned ends a run of failed searches
