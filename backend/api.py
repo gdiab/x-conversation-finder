@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
-from temporalio.client import Client, WorkflowUpdateFailedError
+from temporalio.client import Client, WorkflowExecutionStatus, WorkflowUpdateFailedError
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
@@ -784,13 +784,14 @@ async def start_watch(request: StartWatchRequest):
 # A running watch answers its get_status query (backend/workflows/
 # topic_watch.py): after SEARCH_FAILURE_WARNING_THRESHOLD transient search
 # failures in a row it is flagged, so the owner sees that it finds nothing.
-# A watch that failed (a permanent search error, or any error on code from
-# before the transient-error patch) is listed too, until it is restarted
-# under the same id or WATCH_FAILED_LIST_DAYS pass.
+# A watch whose newest run failed (a permanent search error, or any error on
+# code from before the transient-error patch) is listed too, until it is
+# restarted under the same id or WATCH_FAILED_LIST_DAYS pass. Each id is
+# judged by its newest run, so a failure followed by a restart that was
+# later stopped is not listed.
 
 WATCH_FAILED_LIST_DAYS = 7
 WATCH_STATUS_QUERY_TIMEOUT_SEC = 5.0
-WATCH_LIST_LIMIT = 200
 
 
 def watch_account_and_topic(workflow_id: str) -> tuple[str, str]:
@@ -799,6 +800,13 @@ def watch_account_and_topic(workflow_id: str) -> tuple[str, str]:
     if len(parts) == 3 and parts[0] == "watch":
         return parts[1], parts[2]
     return "", workflow_id
+
+
+def _newer_run(a, b):
+    """The run started later (a running run wins a tie)."""
+    a_key = (a.start_time or datetime.min.replace(tzinfo=timezone.utc), a.close_time is None)
+    b_key = (b.start_time or datetime.min.replace(tzinfo=timezone.utc), b.close_time is None)
+    return b if b_key > a_key else a
 
 
 async def _watch_status(workflow_id: str, run_id: str) -> tuple[Optional[dict], Optional[str]]:
@@ -815,6 +823,22 @@ async def _watch_status(workflow_id: str, run_id: str) -> tuple[Optional[dict], 
         return None, f"The watch's status could not be read: {e}"
 
 
+def _watch_row(wf, state, status=None, status_error=None):
+    account, topic = watch_account_and_topic(wf.id)
+    failures = (status or {}).get("consecutive_search_failures") or 0
+    return {
+        "workflow_id": wf.id,
+        "account": account,
+        "topic": topic,
+        "state": state,
+        "started_at": wf.start_time.isoformat() if wf.start_time else None,
+        "closed_at": wf.close_time.isoformat() if wf.close_time and state == "failed" else None,
+        "status": status,
+        "status_error": status_error,
+        "search_warning": state == "running" and failures >= SEARCH_FAILURE_WARNING_THRESHOLD,
+    }
+
+
 @app.get("/api/watches")
 async def list_watches():
     """The watches: running ones with their search health, and recently
@@ -825,61 +849,25 @@ async def list_watches():
     since = (datetime.now(timezone.utc) - timedelta(days=WATCH_FAILED_LIST_DAYS)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
-    running, failed = [], {}
-
-    async def first_rows(query):
-        rows = []
-        async for wf in temporal_client.list_workflows(query, page_size=WATCH_LIST_LIMIT):
-            rows.append(wf)
-            if len(rows) >= WATCH_LIST_LIMIT:
-                break
-        return rows
-
+    # Every running run and every run closed in the window (failed, stopped,
+    # continued as new), newest run per id. The SDK's iterator reads every
+    # page, so no watch is left out.
+    newest = {}
     try:
-        running = await first_rows('WorkflowType="TopicWatch" AND ExecutionStatus="Running"')
-        for wf in await first_rows(
-            f'WorkflowType="TopicWatch" AND ExecutionStatus="Failed" AND CloseTime > "{since}"'
+        async for wf in temporal_client.list_workflows(
+            f'WorkflowType="TopicWatch" AND (ExecutionStatus="Running" OR CloseTime > "{since}")'
         ):
-            # newest failed run per id
-            kept = failed.get(wf.id)
-            if kept is None or (wf.close_time and kept.close_time and wf.close_time > kept.close_time):
-                failed[wf.id] = wf
+            kept = newest.get(wf.id)
+            newest[wf.id] = wf if kept is None else _newer_run(kept, wf)
     except Exception as e:
         logger.error("Listing watches failed: %s", e, exc_info=e)
         return error_response(500, "server_error", f"Failed to list watches: {e}")
 
+    running = [wf for wf in newest.values() if wf.status == WorkflowExecutionStatus.RUNNING]
+    failed = [wf for wf in newest.values() if wf.status == WorkflowExecutionStatus.FAILED]
     statuses = await asyncio.gather(*(_watch_status(wf.id, wf.run_id) for wf in running))
-    watches = []
-    for wf, (status, status_error) in zip(running, statuses):
-        account, topic = watch_account_and_topic(wf.id)
-        failures = (status or {}).get("consecutive_search_failures") or 0
-        watches.append({
-            "workflow_id": wf.id,
-            "account": account,
-            "topic": topic,
-            "state": "running",
-            "started_at": wf.start_time.isoformat() if wf.start_time else None,
-            "closed_at": None,
-            "status": status,
-            "status_error": status_error,
-            "search_warning": failures >= SEARCH_FAILURE_WARNING_THRESHOLD,
-        })
-    running_ids = {wf.id for wf in running}
-    for wf in failed.values():
-        if wf.id in running_ids:
-            continue  # restarted under the same id
-        account, topic = watch_account_and_topic(wf.id)
-        watches.append({
-            "workflow_id": wf.id,
-            "account": account,
-            "topic": topic,
-            "state": "failed",
-            "started_at": wf.start_time.isoformat() if wf.start_time else None,
-            "closed_at": wf.close_time.isoformat() if wf.close_time else None,
-            "status": None,
-            "status_error": None,
-            "search_warning": False,
-        })
+    watches = [_watch_row(wf, "running", status, error) for wf, (status, error) in zip(running, statuses)]
+    watches += [_watch_row(wf, "failed") for wf in failed]
     watches.sort(key=lambda w: (w["state"] != "failed", not w["search_warning"], w["workflow_id"]))
     return {
         "watches": watches,

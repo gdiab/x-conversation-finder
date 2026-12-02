@@ -26,7 +26,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from temporalio import activity
-from temporalio.client import WorkflowFailureError, WorkflowHistory
+from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError, WorkflowHistory
 from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
@@ -496,25 +496,31 @@ async def test_the_activity_reports_x_status_for_the_watch(monkeypatch, status, 
 # ---------- GET /api/watches ----------
 
 NOW = datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc)
+RUNNING, FAILED, COMPLETED, CONTINUED = (
+    WorkflowExecutionStatus.RUNNING,
+    WorkflowExecutionStatus.FAILED,
+    WorkflowExecutionStatus.COMPLETED,
+    WorkflowExecutionStatus.CONTINUED_AS_NEW,
+)
 
 
-def _execution(workflow_id, run_id, started, closed=None):
-    return SimpleNamespace(id=workflow_id, run_id=run_id, start_time=started, close_time=closed)
+def _execution(workflow_id, run_id, status, started, closed=None):
+    return SimpleNamespace(id=workflow_id, run_id=run_id, status=status, start_time=started, close_time=closed)
 
 
 class FakeTemporal:
-    """list_workflows and get_status answers keyed by run id."""
+    """list_workflows over `executions` (in no particular order, as
+    visibility may return them) and get_status answers keyed by run id."""
 
-    def __init__(self, running, failed, statuses):
-        self.running, self.failed, self.statuses = running, failed, statuses
+    def __init__(self, executions, statuses):
+        self.executions, self.statuses = executions, statuses
         self.queries = []
 
     def list_workflows(self, query=None, *, page_size=1000, next_page_token=None, rpc_metadata={}, rpc_timeout=None):
         self.queries.append(query)
-        rows = self.running if 'ExecutionStatus="Running"' in query else self.failed
 
         async def rows_iter():
-            for row in rows:
+            for row in self.executions:
                 yield row
 
         return rows_iter()
@@ -533,14 +539,6 @@ class FakeTemporal:
         return SimpleNamespace(query=query)
 
 
-def _status_answer(failures, error=None):
-    return {
-        "iteration": 4, "poll_interval_hours": 3, "consecutive_search_failures": failures,
-        "last_search_error": error, "last_search_error_at": "2026-12-02T16:36:19+00:00" if error else None,
-        "stop_requested": False,
-    }
-
-
 def test_the_fake_lists_workflows_as_the_sdk_client_does():
     """The API calls list_workflows with the SDK's own parameters (an
     earlier draft passed `limit`, which temporalio 1.7 does not take)."""
@@ -553,6 +551,14 @@ def test_the_fake_lists_workflows_as_the_sdk_client_does():
     assert [p.kind for p in real.parameters.values()] == [p.kind for p in fake.parameters.values()]
 
 
+def _status_answer(failures, error=None):
+    return {
+        "iteration": 4, "poll_interval_hours": 3, "consecutive_search_failures": failures,
+        "last_search_error": error, "last_search_error_at": "2026-12-02T16:36:19+00:00" if error else None,
+        "stop_requested": False,
+    }
+
+
 @pytest.fixture
 def watches_http(monkeypatch):
     def _make(fake):
@@ -561,22 +567,36 @@ def watches_http(monkeypatch):
     return _make
 
 
+async def _list(watches_http, fake):
+    async with watches_http(fake) as http:
+        response = await http.get("/api/watches")
+    assert response.status_code == 200
+    body = response.json()
+    by_id = {}
+    for watch in body["watches"]:
+        by_id.setdefault(watch["workflow_id"], []).append(watch)
+    return body, by_id
+
+
 @pytest.mark.asyncio
 async def test_the_watch_list_flags_repeated_failures_and_lists_failed_watches(watches_http, monkeypatch):
     monkeypatch.setattr(api, "WATCH_STATUS_QUERY_TIMEOUT_SEC", 0.05)
-    started = NOW - timedelta(days=1)
+    day = NOW - timedelta(days=1)
     fake = FakeTemporal(
-        running=[
-            _execution("watch:acct:healthy", "r1", started),
-            _execution("watch:acct:flaky", "r2", started),
-            _execution("watch:acct:failing: with colon", "r3", started),
-            _execution("watch:acct:no-worker", "r4", started),
-            _execution("watch:acct:restarted", "r5", started),
-        ],
-        failed=[
-            _execution("watch:acct:dead", "f1", started, NOW - timedelta(hours=3)),
-            _execution("watch:acct:dead", "f0", started - timedelta(days=2), NOW - timedelta(days=2)),
-            _execution("watch:acct:restarted", "f2", started, NOW - timedelta(hours=1)),
+        executions=[
+            _execution("watch:acct:healthy", "r1", RUNNING, day),
+            _execution("watch:acct:healthy", "r1-old", CONTINUED, day - timedelta(days=3), day),
+            _execution("watch:acct:flaky", "r2", RUNNING, day),
+            _execution("watch:acct:failing: with colon", "r3", RUNNING, day),
+            _execution("watch:acct:no-worker", "r4", RUNNING, day),
+            # failed, then restarted: listed once, as running
+            _execution("watch:acct:restarted", "r5", RUNNING, NOW - timedelta(minutes=30)),
+            _execution("watch:acct:restarted", "f2", FAILED, day, NOW - timedelta(hours=1)),
+            # failed twice: listed once, with the newest failure
+            _execution("watch:acct:dead", "f0", FAILED, day - timedelta(days=2), NOW - timedelta(days=2)),
+            _execution("watch:acct:dead", "f1", FAILED, day, NOW - timedelta(hours=3)),
+            # stopped by its owner: not listed
+            _execution("watch:acct:stopped", "c1", COMPLETED, day, NOW - timedelta(hours=2)),
         ],
         statuses={
             "r1": _status_answer(0),
@@ -586,35 +606,69 @@ async def test_the_watch_list_flags_repeated_failures_and_lists_failed_watches(w
             "r5": RuntimeError("unknown queryType get_status"),
         },
     )
-    async with watches_http(fake) as http:
-        response = await http.get("/api/watches")
-    assert response.status_code == 200
-    body = response.json()
+    body, by_id = await _list(watches_http, fake)
     assert body["search_failure_warning_threshold"] == SEARCH_FAILURE_WARNING_THRESHOLD
-    by_id = {}
-    for watch in body["watches"]:
-        by_id.setdefault(watch["workflow_id"], []).append(watch)
 
-    assert by_id["watch:acct:failing: with colon"][0]["search_warning"] is True
-    assert by_id["watch:acct:failing: with colon"][0]["topic"] == "failing: with colon"
-    assert by_id["watch:acct:failing: with colon"][0]["account"] == "acct"
+    flagged = by_id["watch:acct:failing: with colon"][0]
+    assert flagged["search_warning"] is True
+    assert (flagged["account"], flagged["topic"]) == ("acct", "failing: with colon")
     assert by_id["watch:acct:flaky"][0]["search_warning"] is False
+    assert [w["state"] for w in by_id["watch:acct:healthy"]] == ["running"]
     assert by_id["watch:acct:healthy"][0]["status"]["consecutive_search_failures"] == 0
     assert "did not answer" in by_id["watch:acct:no-worker"][0]["status_error"]
     assert by_id["watch:acct:no-worker"][0]["status"] is None
-    # a restarted watch is listed once, as running
     assert [w["state"] for w in by_id["watch:acct:restarted"]] == ["running"]
     assert "could not be read" in by_id["watch:acct:restarted"][0]["status_error"]
-    # a failed watch is listed once, with its newest close time
     dead = by_id["watch:acct:dead"]
     assert len(dead) == 1 and dead[0]["state"] == "failed"
     assert dead[0]["closed_at"] == (NOW - timedelta(hours=3)).isoformat()
+    assert "watch:acct:stopped" not in by_id
     # failed first, then flagged, then the rest
     order = [w["workflow_id"] for w in body["watches"]]
     assert order[:2] == ["watch:acct:dead", "watch:acct:failing: with colon"]
-    # only TopicWatch executions; failed ones from a bounded window
-    assert all('WorkflowType="TopicWatch"' in q for q in fake.queries)
-    assert any('CloseTime >' in q for q in fake.queries)
+    # one query: TopicWatch runs, running or closed in a bounded window
+    assert len(fake.queries) == 1
+    assert 'WorkflowType="TopicWatch"' in fake.queries[0] and "CloseTime >" in fake.queries[0]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_restarted_then_stopped_is_not_listed(watches_http):
+    """Codex review round 1: a failure followed by a restart that the owner
+    later stopped is not shown as a failed watch."""
+    day = NOW - timedelta(days=1)
+    fake = FakeTemporal(
+        executions=[
+            _execution("watch:acct:topic", "f1", FAILED, day - timedelta(days=1), day),
+            _execution("watch:acct:topic", "c1", COMPLETED, day + timedelta(hours=1), NOW - timedelta(hours=1)),
+        ],
+        statuses={},
+    )
+    body, _ = await _list(watches_http, fake)
+    assert body["watches"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_a_stopped_run_is_listed(watches_http):
+    day = NOW - timedelta(days=1)
+    fake = FakeTemporal(
+        executions=[
+            _execution("watch:acct:topic", "f1", FAILED, day + timedelta(hours=1), NOW - timedelta(hours=1)),
+            _execution("watch:acct:topic", "c1", COMPLETED, day - timedelta(days=1), day),
+        ],
+        statuses={},
+    )
+    _, by_id = await _list(watches_http, fake)
+    assert [w["state"] for w in by_id["watch:acct:topic"]] == ["failed"]
+
+
+@pytest.mark.asyncio
+async def test_the_watch_list_reads_every_page(watches_http):
+    """No cap: 250 running watches are all listed."""
+    day = NOW - timedelta(days=1)
+    executions = [_execution(f"watch:acct:t{i}", f"r{i}", RUNNING, day) for i in range(250)]
+    fake = FakeTemporal(executions, {f"r{i}": _status_answer(0) for i in range(250)})
+    body, _ = await _list(watches_http, fake)
+    assert len(body["watches"]) == 250
 
 
 @pytest.mark.asyncio
@@ -631,7 +685,7 @@ async def test_the_watch_list_answers_a_listing_failure_with_a_code(watches_http
         def list_workflows(self, query=None, *, page_size=1000, next_page_token=None, rpc_metadata={}, rpc_timeout=None):
             raise RuntimeError("visibility unavailable")
 
-    async with watches_http(Broken([], [], {})) as http:
+    async with watches_http(Broken([], {})) as http:
         response = await http.get("/api/watches")
     assert response.status_code == 500
     assert response.json()["code"] == "server_error"
