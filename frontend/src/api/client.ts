@@ -647,3 +647,52 @@ export async function removeSkippedAccount(handle: string): Promise<string[]> {
   }
   return (await response.json()).handles;
 }
+
+// --- Watches: each watch's search health ---
+// A running watch that failed this many searches in a row (network down, X
+// unavailable) is flagged with search_warning; it keeps polling. A watch
+// that failed for good (a refused request, an unexpected error) is listed
+// with state "failed" until it is restarted.
+
+export interface WatchSearchStatus {
+  iteration: number | null;
+  poll_interval_hours: number | null;
+  consecutive_search_failures: number;
+  last_search_error: string | null;
+  /** ISO 8601, UTC */
+  last_search_error_at: string | null;
+  /** ISO 8601, UTC: the last search was refused by the daily X budget */
+  budget_paused_at: string | null;
+  /** the budget's refusal, e.g. "BudgetExceeded: Budget kill switch enabled in database" */
+  budget_pause_reason: string | null;
+  stop_requested: boolean;
+}
+
+export interface Watch {
+  workflow_id: string;
+  account: string;
+  topic: string;
+  state: 'running' | 'failed';
+  started_at: string | null;
+  closed_at: string | null;
+  /** null for a failed watch, or when the running watch did not answer */
+  status: WatchSearchStatus | null;
+  /** why a running watch's status is missing (for example no worker) */
+  status_error: string | null;
+  search_warning: boolean;
+  /** the last search was refused by the daily X budget; it searches again at the next poll */
+  budget_paused: boolean;
+}
+
+export interface WatchList {
+  watches: Watch[];
+  search_failure_warning_threshold: number;
+}
+
+export async function listWatches(): Promise<WatchList> {
+  const response = await fetch(`${API_BASE}/watches`);
+  if (!response.ok) {
+    throw new Error(`Failed to load watches: ${await refusalDetail(response)}`);
+  }
+  return response.json();
+}

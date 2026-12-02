@@ -45,6 +45,7 @@ from backend.config import get_settings
 from backend.database import BudgetReconciliationDB, BudgetReservationDB, get_db
 from backend.models import Evidence, FounderMaterial, Post, ReplyPlan
 from backend.ports import SearchResult, XClientPort
+from backend.search_errors import X_HTTP_STATUS_ERROR_TYPE
 
 
 USAGE_IN, USAGE_OUT = 120, 30
@@ -640,8 +641,11 @@ async def test_search_ambiguous_error_keeps_reads_counted(status):
     activities = XActivities(ScriptedXClient([_x_status_error(status)]))
     arg = SearchRecentInput(query="synthetic", max_results=10, idempotency_key="k")
 
-    with pytest.raises(httpx.HTTPStatusError):
+    # search_recent reports the status to the watch (backend/search_errors.py)
+    with pytest.raises(ApplicationError) as excinfo:
         await _env(attempt=1).run(activities.search_recent, arg)
+    assert excinfo.value.type == X_HTTP_STATUS_ERROR_TYPE and excinfo.value.details == (status,)
+    assert isinstance(excinfo.value.__cause__, httpx.HTTPStatusError)
     assert get_today_budget()["x_reads"] == 10
 
 
@@ -655,8 +659,14 @@ async def test_search_rejected_request_releases_reads(error):
     activities = XActivities(ScriptedXClient([error]))
     arg = SearchRecentInput(query="synthetic", max_results=10, idempotency_key="k")
 
-    with pytest.raises(type(error)):
+    # an X status reaches the watch as X_HTTP_STATUS_ERROR_TYPE, caused by the HTTP error
+    with pytest.raises(ApplicationError) as excinfo:
         await _env(attempt=1).run(activities.search_recent, arg)
+    if isinstance(error, httpx.HTTPStatusError):
+        assert excinfo.value.type == X_HTTP_STATUS_ERROR_TYPE
+        assert excinfo.value.__cause__ is error
+    else:
+        assert excinfo.value is error
 
     budget = get_today_budget()
     assert budget["x_reads"] == 0

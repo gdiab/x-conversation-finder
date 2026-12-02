@@ -7,6 +7,7 @@ import { Banner, Button, Section } from '@outpost/ds';
 import { ReviewCard } from './components/ReviewCard';
 import { StartWatchForm } from './components/StartWatchForm';
 import { SkippedAccounts } from './components/SkippedAccounts';
+import { WatchList } from './components/WatchList';
 import { compareQueueOrder } from './components/ReachSummary';
 import { listReviews } from './api/client';
 import type { ReviewCard as ReviewCardType } from './api/client';
@@ -16,6 +17,8 @@ function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showSkipped, setShowSkipped] = useState(false);
+  // bumped when a watch is started, so the watch list shows it
+  const [watchesKey, setWatchesKey] = useState(0);
 
   // Skipped cards have no draft to post; keep them out of the queue.
   const activeCards = cards.filter((c) => c.status !== 'skipped');
@@ -90,7 +93,14 @@ function App() {
         </div>
       </header>
 
-      <StartWatchForm onSuccess={loadReviews} />
+      <WatchList refreshKey={watchesKey} />
+
+      <StartWatchForm
+        onSuccess={() => {
+          loadReviews();
+          setWatchesKey((key) => key + 1);
+        }}
+      />
 
       <SkippedAccounts />
 

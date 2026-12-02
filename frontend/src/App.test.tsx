@@ -8,7 +8,8 @@ import { makeCard, makeCardBy, makeEvidence, makeReach } from './test/fixtures';
 vi.mock('./api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./api/client')>();
   // issue #48: the Skipped accounts box loads its list on mount
-  return { ...actual, listReviews: vi.fn(), startWatch: vi.fn(), getSkippedAccounts: vi.fn(async () => []) };
+  return { ...actual, listReviews: vi.fn(), startWatch: vi.fn(), getSkippedAccounts: vi.fn(async () => []),
+    listWatches: vi.fn(async () => ({ watches: [], search_failure_warning_threshold: 3 })) };
 });
 
 const listReviewsMock = vi.mocked(listReviews);
