@@ -837,6 +837,9 @@ def _watch_row(wf, state, status=None, status_error=None):
         "status": status,
         "status_error": status_error,
         "search_warning": state == "running" and failures >= SEARCH_FAILURE_WARNING_THRESHOLD,
+        # the last search was refused by the daily X budget; the watch
+        # searches again at its next poll
+        "budget_paused": state == "running" and bool((status or {}).get("budget_paused_at")),
     }
 
 

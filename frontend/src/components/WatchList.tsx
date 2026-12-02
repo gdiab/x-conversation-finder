@@ -33,6 +33,8 @@ function WatchRow({ watch, threshold }: { watch: Watch; threshold: number }) {
           <Tag accent="oxide">Failed</Tag>
         ) : watch.search_warning ? (
           <Tag accent="caution">Searches failing</Tag>
+        ) : watch.budget_paused ? (
+          <Tag accent="caution">Budget used up</Tag>
         ) : (
           <Tag accent="moss">Running</Tag>
         )}
@@ -59,6 +61,14 @@ function WatchRow({ watch, threshold }: { watch: Watch; threshold: number }) {
           The last search failed ({failures} in a row): {watch.status?.last_search_error}. It searches
           again at the next poll.
         </p>
+      )}
+
+      {watch.state === 'running' && watch.budget_paused && (
+        <Banner tone="warning">
+          The daily X budget was used up at {when(watch.status?.budget_paused_at ?? null)}, so this watch
+          did not search. It searches again at each poll, and finds posts again once the budget resets
+          (midnight UTC).
+        </Banner>
       )}
 
       {watch.state === 'running' && watch.status_error && (
@@ -114,15 +124,15 @@ export function WatchList({ refreshKey = 0 }: { refreshKey?: number }) {
   }, [refreshKey]);
 
   const watches = list?.watches ?? [];
-  const flagged = watches.filter((w) => w.state === 'failed' || w.search_warning).length;
+  const flagged = watches.filter((w) => w.state === 'failed' || w.search_warning || w.budget_paused).length;
 
   return (
     <Section intensity="instrument" className="op-panel wl" aria-labelledby="wl-title">
       <div className="op-panel-head wl__bar">
-        <h3 id="wl-title" className="app-section-title" style={{ fontSize: '22px' }}>
+        <h2 id="wl-title" className="app-section-title" style={{ fontSize: '22px' }}>
           Watches{list ? ` (${watches.length})` : ''}
           {flagged > 0 && <span className="wl__flagged"> · {flagged} need attention</span>}
-        </h3>
+        </h2>
         <Button variant="ghost" size="sm" onClick={load} disabled={loading}>
           Refresh watches
         </Button>

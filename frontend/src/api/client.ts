@@ -661,6 +661,8 @@ export interface WatchSearchStatus {
   last_search_error: string | null;
   /** ISO 8601, UTC */
   last_search_error_at: string | null;
+  /** ISO 8601, UTC: the last search was refused by the daily X budget */
+  budget_paused_at: string | null;
   stop_requested: boolean;
 }
 
@@ -676,6 +678,8 @@ export interface Watch {
   /** why a running watch's status is missing (for example no worker) */
   status_error: string | null;
   search_warning: boolean;
+  /** the last search was refused by the daily X budget; it searches again at the next poll */
+  budget_paused: boolean;
 }
 
 export interface WatchList {

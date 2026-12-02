@@ -347,9 +347,19 @@ async def test_a_budget_pause_leaves_the_failure_count_alone(make_topic_watch_in
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with Worker(env.client, task_queue="budget", workflows=[TopicWatchWorkflow], activities=[search]):
             handle = await _start(env, "budget", "watch:test:budget", make_topic_watch_input, config=_config())
-            await env.sleep(timedelta(hours=1, minutes=10))
+            await env.sleep(timedelta(minutes=10))
+            assert (await _status(handle))["budget_paused_at"] is None
+            await env.sleep(timedelta(hours=1))
             assert len(calls) == 2
-            assert (await _status(handle))["consecutive_search_failures"] == 1
+            paused = await _status(handle)
+            assert paused["consecutive_search_failures"] == 1
+            # Codex review round 3: a budget pause is shown, not counted
+            assert paused["budget_paused_at"]
+
+            # the next search succeeds: both are cleared
+            await env.sleep(timedelta(hours=1))
+            ok = await _status(handle)
+            assert ok["consecutive_search_failures"] == 0 and ok["budget_paused_at"] is None
             await handle.signal("stop")
             assert await handle.result() == "stopped"
 
@@ -357,9 +367,9 @@ async def test_a_budget_pause_leaves_the_failure_count_alone(make_topic_watch_in
 @pytest.mark.asyncio
 async def test_the_failure_count_survives_continue_as_new(make_topic_watch_input):
     connect = lambda: httpx.ConnectError("down", request=_request())
-    # iterations 0 and 1 of the first run fail; Continue-As-New after 2;
-    # the next run's first search fails too, then one succeeds
-    search, calls = scripted_search({0: connect, 1: connect, 2: connect})
+    # the first run's search fails, then the budget pauses it; Continue-As-New
+    # after 2; the next run's first search fails too, then one succeeds
+    search, calls = scripted_search({0: connect, 1: lambda: BudgetExceeded("cap"), 2: connect})
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with Worker(env.client, task_queue="can", workflows=[TopicWatchWorkflow], activities=[search]):
             first_run = await _start(
@@ -371,20 +381,24 @@ async def test_the_failure_count_survives_continue_as_new(make_topic_watch_input
             assert len(calls) == 3
             assert (await latest.describe()).run_id != first_run.result_run_id
             status = await _status(latest)
-            assert status["consecutive_search_failures"] == 3
+            # iteration 1's budget pause did not reset or add to the count
+            assert status["consecutive_search_failures"] == 2
             assert status["last_search_error"] == "ConnectError: down"
+            assert status["budget_paused_at"]  # carried from the first run
             assert status["iteration"] == 0
 
             # the input the new run was started with carries the count
             history = await latest.fetch_history()
             started = history.events[0].workflow_execution_started_event_attributes
             carried = json.loads(started.input.payloads[0].data)
-            assert carried["consecutive_search_failures"] == 2
+            assert carried["consecutive_search_failures"] == 1
             assert carried["last_search_error"] == "ConnectError: down"
             assert carried["last_search_error_at"]
+            assert carried["budget_paused_at"]
 
             await env.sleep(timedelta(hours=1))
-            assert (await _status(latest))["consecutive_search_failures"] == 0
+            ok = await _status(latest)
+            assert ok["consecutive_search_failures"] == 0 and ok["budget_paused_at"] is None
             await latest.signal("stop")
             assert await latest.result() == "stopped"
             await Replayer(workflows=[TopicWatchWorkflow]).replay_workflow(await latest.fetch_history())
@@ -551,11 +565,11 @@ def test_the_fake_lists_workflows_as_the_sdk_client_does():
     assert [p.kind for p in real.parameters.values()] == [p.kind for p in fake.parameters.values()]
 
 
-def _status_answer(failures, error=None):
+def _status_answer(failures, error=None, budget_paused_at=None):
     return {
         "iteration": 4, "poll_interval_hours": 3, "consecutive_search_failures": failures,
         "last_search_error": error, "last_search_error_at": "2026-12-02T16:36:19+00:00" if error else None,
-        "stop_requested": False,
+        "budget_paused_at": budget_paused_at, "stop_requested": False,
     }
 
 
@@ -599,7 +613,7 @@ async def test_the_watch_list_flags_repeated_failures_and_lists_failed_watches(w
             _execution("watch:acct:stopped", "c1", COMPLETED, day, NOW - timedelta(hours=2)),
         ],
         statuses={
-            "r1": _status_answer(0),
+            "r1": _status_answer(0, budget_paused_at="2026-12-02T15:00:00+00:00"),
             "r2": _status_answer(SEARCH_FAILURE_WARNING_THRESHOLD - 1, "ConnectError: down"),
             "r3": _status_answer(SEARCH_FAILURE_WARNING_THRESHOLD, "ConnectError: down"),
             "r4": "hang",
@@ -615,6 +629,9 @@ async def test_the_watch_list_flags_repeated_failures_and_lists_failed_watches(w
     assert by_id["watch:acct:flaky"][0]["search_warning"] is False
     assert [w["state"] for w in by_id["watch:acct:healthy"]] == ["running"]
     assert by_id["watch:acct:healthy"][0]["status"]["consecutive_search_failures"] == 0
+    assert by_id["watch:acct:healthy"][0]["budget_paused"] is True
+    assert by_id["watch:acct:flaky"][0]["budget_paused"] is False
+    assert by_id["watch:acct:dead"][0]["budget_paused"] is False
     assert "did not answer" in by_id["watch:acct:no-worker"][0]["status_error"]
     assert by_id["watch:acct:no-worker"][0]["status"] is None
     assert [w["state"] for w in by_id["watch:acct:restarted"]] == ["running"]

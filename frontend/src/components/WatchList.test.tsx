@@ -26,10 +26,12 @@ function watch(overrides: Partial<Watch> = {}): Watch {
       consecutive_search_failures: 0,
       last_search_error: null,
       last_search_error_at: null,
+      budget_paused_at: null,
       stop_requested: false,
     },
     status_error: null,
     search_warning: false,
+    budget_paused: false,
     ...overrides,
   };
 }
@@ -45,6 +47,7 @@ function failing(failures: number, warning: boolean): Watch {
       consecutive_search_failures: failures,
       last_search_error: 'ConnectError: [Errno 8] nodename nor servname provided',
       last_search_error_at: '2026-12-02T16:36:19+00:00',
+      budget_paused_at: null,
       stop_requested: false,
     },
   });
@@ -156,5 +159,20 @@ describe('WatchList', () => {
     });
     expect(await row(/flaky \(founder\)/)).toBeInTheDocument();
     expect(listMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a budget pause without counting it as a failed search', async () => {
+    const base = watch();
+    listMock.mockResolvedValue(listOf(watch({
+      budget_paused: true,
+      status: { ...base.status!, budget_paused_at: '2026-12-02T15:00:00+00:00' },
+    })));
+    render(<WatchList />);
+
+    const item = await row(/agents \(founder\)/);
+    expect(within(item).getByText('Budget used up')).toBeInTheDocument();
+    expect(within(item).getByText(/daily X budget was used up/)).toBeInTheDocument();
+    expect(within(item).queryByText(/searches failed/)).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 2, name: /1 need attention/ })).toBeInTheDocument();
   });
 });
