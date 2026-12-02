@@ -294,6 +294,14 @@ body { min-height: 100vh; }
 .rq-post__author { color: var(--op-bone); font-weight: 700; margin-bottom: var(--op-space-1); overflow-wrap: anywhere; }
 .rq-post__text { color: var(--op-ash); white-space: pre-wrap; overflow-wrap: anywhere; }
 .rq-post__removed { font-style: italic; color: var(--op-dust); }
+/* The author's thread around the post: the other posts muted, the post itself marked */
+.rq-thread { margin-bottom: var(--op-space-2); }
+.rq-thread--later { margin-top: var(--op-space-2); margin-bottom: 0; }
+.rq-thread__list { list-style: none; margin: var(--op-space-1) 0 0; padding: 0 0 0 var(--op-space-2); border-left: var(--op-plate) solid var(--op-line); }
+.rq-thread__post { margin-bottom: var(--op-space-2); opacity: 0.8; }
+.rq-thread__post:last-child { margin-bottom: 0; }
+.rq-thread__link { font-size: 12px; }
+.rq-thread__matched { padding-left: var(--op-space-2); border-left: var(--op-plate) solid var(--op-oxide); }
 .rq-counts { margin: 0; }
 .rq-post__counts { font: 400 11px / 1.4 var(--op-family-mono); color: var(--op-dust); margin-top: var(--op-space-2); }
 

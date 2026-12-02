@@ -11,6 +11,36 @@ export type ReviewStatus =
   | "expired" 
   | "followup_due";
 
+// One post of the author's own thread around the matched post (its author is
+// the matched post's author). Text is the whole post, also for long posts.
+export interface ThreadPost {
+  id: string;
+  text: string;
+  created_at?: string;
+  url?: string;
+}
+
+// The author's thread around the post (backend/author_thread.py): read after
+// research and before the plan; the plan and a written draft are given it
+// (an assembled draft is not).
+//   read          - the author's posts around this one were read (maybe none)
+//   not_in_thread - nothing suggested a thread by the author; nothing was read
+//   not_read      - the read failed or the X budget refused it
+//   off           - AUTHOR_THREAD_ENABLED=false: not looked for; the card shows nothing
+export interface AuthorThread {
+  status: string;
+  earlier: ThreadPost[];
+  later: ThreadPost[];
+  earlier_complete?: boolean;
+  later_complete?: boolean;
+  not_read_reason?: string | null;
+  // "earlier: <type>" / "later: <type>" for a side an X error stopped
+  read_errors?: string[];
+  x_reads?: number;
+  // Set when the post was removed: the thread's posts went with it
+  text_removed?: boolean;
+}
+
 // Issue #4: should-we-reply features. The first four fields are what the
 // research model proposed; the rest are set by code (backend/gate/reply_fit.py).
 export interface ReplyFit {
@@ -220,6 +250,9 @@ export interface ReviewCard {
     draft_mode_note?: string | null;
     // issue #41: the watch's product URL (absent for a watch started without one)
     product_url?: string | null;
+    // The author's thread around the post. Absent on cards researched before
+    // the step existed and on cards whose post had no thread read.
+    author_thread?: AuthorThread | null;
   };
   status: ReviewStatus;
   created_at: string;

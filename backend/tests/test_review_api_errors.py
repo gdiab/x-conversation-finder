@@ -87,7 +87,7 @@ def _worker(env, x_activities, agent=None, store=store_card):
         task_queue="test",
         workflows=[ReviewWorkflow],
         activities=[
-            x_activities.lookup_post,
+            x_activities.lookup_post, x_activities.fetch_author_thread,
             x_activities.check_followup,
             reply_activities.research_post,
             reply_activities.plan_reply,

@@ -13,6 +13,7 @@ from temporalio.exceptions import ApplicationError
 
 from backend.ports import SearchResult, XClientPort
 from backend.models import Post, Author
+from backend.author_thread import X_REQUEST_TIMEOUT_SEC
 
 _VALID_POST_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -29,7 +30,29 @@ POST_GONE_PROBLEM_TYPES = (
 # which confirm_posted and check_followup need: in X API v2 every post in a
 # thread carries the root's conversation_id, so that alone cannot tell a
 # direct reply from any other post in the thread.
-_TWEET_FIELDS = "created_at,conversation_id,in_reply_to_user_id,referenced_tweets,reply_settings,public_metrics"
+# note_tweet: a post longer than 280 characters comes back with only its
+# first part in `text`; the whole text is in note_tweet.text, and X returns
+# it only when the field is asked for.
+_TWEET_FIELDS = (
+    "created_at,conversation_id,in_reply_to_user_id,referenced_tweets,"
+    "reply_settings,public_metrics,note_tweet"
+)
+
+
+def full_text(tweet: dict) -> str:
+    """The post's whole text: note_tweet.text for a long post, else text.
+
+    X API v2 cuts a long post's `text` (about the first 280 characters plus
+    a link to the post) and puts the whole text in note_tweet.text. Every
+    reader of the post (research, plan, drafts, the claim gate's quote
+    checks, the card) uses Post.text, so it is set from here.
+    """
+    note = tweet.get("note_tweet")
+    if isinstance(note, dict):
+        note_text = note.get("text")
+        if isinstance(note_text, str) and note_text.strip():
+            return note_text
+    return tweet.get("text", "")
 
 
 def _replied_to_id(tweet: dict) -> Optional[str]:
@@ -146,7 +169,7 @@ class HttpXClient(XClientPort):
                 f"{self.base_url}/tweets/search/recent",
                 headers=self._get_headers(),
                 params=params,
-                timeout=30.0,
+                timeout=float(X_REQUEST_TIMEOUT_SEC),
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
@@ -197,7 +220,7 @@ class HttpXClient(XClientPort):
             
             post = Post(
                 id=tweet["id"],
-                text=tweet.get("text", ""),
+                text=full_text(tweet),
                 author=author,
                 created_at=tweet.get("created_at", datetime.now(timezone.utc).isoformat()),
                 like_count=metrics.get("like_count", 0),
@@ -256,7 +279,7 @@ class HttpXClient(XClientPort):
                 f"{self.base_url}/tweets/{safe_post_id}",
                 headers=self._get_headers(),
                 params=params,
-                timeout=30.0,
+                timeout=float(X_REQUEST_TIMEOUT_SEC),
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
@@ -331,7 +354,7 @@ class HttpXClient(XClientPort):
         
         return Post(
             id=tweet["id"],
-            text=tweet.get("text", ""),
+            text=full_text(tweet),
             author=author,
             created_at=tweet.get("created_at", datetime.now(timezone.utc).isoformat()),
             like_count=metrics.get("like_count", 0),

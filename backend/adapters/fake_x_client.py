@@ -111,17 +111,28 @@ class FakeXClient(XClientPort):
             else:
                 terms.append(term)
 
-        # Handle conversation_id:X and in_reply_to_tweet_id:X query syntax
-        if len(terms) == 1 and terms[0].startswith("conversation_id:"):
-            conversation_id = terms[0].split(":", 1)[1].strip()
+        # Operator-only queries, as check_followup and fetch_author_thread
+        # send them: conversation_id:X and in_reply_to_tweet_id:X (the
+        # direct replies to that post), each optionally with one
+        # from:<user id or handle>
+        def operand(prefix):
+            return [t.split(":", 1)[1].strip() for t in terms if t.startswith(prefix)]
+
+        conversation = operand("conversation_id:")
+        parents = operand("in_reply_to_tweet_id:")
+        authors = [a.lower() for a in operand("from:")]
+        operator_only = (
+            len(conversation) + len(parents) == 1
+            and len(authors) <= 1
+            and len(terms) == 1 + len(authors)
+        )
+        if operator_only:
             matching = [
                 p for p in self.posts_database
-                if p.conversation_id == conversation_id
+                if (not conversation or p.conversation_id == conversation[0])
+                and (not parents or p.replied_to_id == parents[0])
+                and (not authors or authors[0] in (p.author.id.lower(), p.author.username.lower()))
             ]
-        elif len(terms) == 1 and terms[0].startswith("in_reply_to_tweet_id:"):
-            # As on X: the direct replies to that post
-            parent_id = terms[0].split(":", 1)[1].strip()
-            matching = [p for p in self.posts_database if p.replied_to_id == parent_id]
         else:
             matching = [
                 p for p in self.posts_database

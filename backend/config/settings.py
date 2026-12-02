@@ -141,6 +141,21 @@ class Settings(BaseSettings):
             raise ValueError(f"watch_poll_interval_hours must be at least 1, got {self.watch_poll_interval_hours}")
         return self
     
+    # The author's thread around a post (backend/author_thread.py), read
+    # once per Review after research and before the plan. Earlier posts: at
+    # most this many post lookups (1 read each) up the chain of self-replies.
+    # Later posts: at most this many, one recent search per post down the
+    # chain (X bills only the posts it returns). 0 reads none on that side.
+    # Posts kept: at most max_earlier + max_later. X bills every post a
+    # search returns (up to 10, X's smallest page, though one is usually
+    # all there is), so the worst case is max_earlier + 10 * max_later reads
+    # (55, $0.275 at the defaults). max_chars: the thread's post text kept for the card and the
+    # prompts, the posts nearest the matched post first.
+    author_thread_enabled: bool = True
+    author_thread_max_earlier: int = Field(default=5, ge=0, le=20)
+    author_thread_max_later: int = Field(default=5, ge=0, le=20)
+    author_thread_max_chars: int = Field(default=4000, ge=0, le=50000)
+
     # Daily read cap (ADR-0005: target ~300 posts/day across topics)
     # Set 2026-11-21: Cost is $0.005/post, so 300 posts = $1.50/day
     daily_post_read_cap: int = 300

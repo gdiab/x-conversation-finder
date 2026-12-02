@@ -77,6 +77,11 @@ REMOVAL_BEFORE_DRAFT_PATCH_ID = "removal-skips-research-and-plan-v1"
 # root's conversation_id) and would accept any post in a thread whose root
 # is the target. Histories recorded before replay the old comparison.
 CONFIRM_DIRECT_REPLY_PATCH_ID = "confirm-direct-reply-by-account-v1"
+# Patch id: a Review started with only a post id reads the author's own
+# thread around the post (fetch_author_thread) after research passes and
+# before the plan, so the plan and drafts see it. Histories recorded before
+# go from research straight to the plan, and replay that way.
+AUTHOR_THREAD_PATCH_ID = "author-thread-before-plan-v1"
 
 # Update rejection types (issue #15). Validators raise ApplicationError with one
 # of these types; backend/api.py maps the type to an HTTP status and a "code"
@@ -133,6 +138,7 @@ with workflow.unsafe.imports_passed_through():
         LookupPostInput,
         CheckFollowupInput,
         CheckWrittenDraftInput,
+        FetchAuthorThreadInput,
     )
     from backend.activities.claim_gate_activity import (
         ClaimGateInput,
@@ -150,8 +156,15 @@ with workflow.unsafe.imports_passed_through():
         CardRef,
     )
     from backend.config.confidence import CONFIDENCE_THRESHOLD
+    from backend.author_thread import DEFAULT_AUTHOR_THREAD_TIMEOUT_SEC, thread_step_timeout_sec
     # issue #23: text kept out of history
-    from backend.models.summaries import DraftSummary, GateSummary, PostLookup, ResearchSummary
+    from backend.models.summaries import (
+        AuthorThreadSummary,
+        DraftSummary,
+        GateSummary,
+        PostLookup,
+        ResearchSummary,
+    )
     from backend.review_docs import EVIDENCE_SLOT, check_slot, edit_results_slot, text_digest
     from backend.gate.failures import NUDGE_REJECTED_PREFIX, gate_skip_reason, gate_steer
     from backend.activities.written_check_activities import record_written_check
@@ -175,6 +188,10 @@ class ReviewConfig:
     followup_delay_seconds: Optional[int] = None  # Override for E2E testing
     activity_max_attempts: int = 3
     review_timeout_hours: int = 48
+    # fetch_author_thread's start-to-close timeout, sized from its X call
+    # count (backend.author_thread.thread_step_timeout_sec). A watch started
+    # before the field gives its Reviews the default caps' value.
+    author_thread_timeout_sec: int = DEFAULT_AUTHOR_THREAD_TIMEOUT_SEC
     
     @staticmethod
     def from_settings(settings):
@@ -188,6 +205,9 @@ class ReviewConfig:
             followup_delay_seconds=settings.followup_delay_seconds,
             activity_max_attempts=settings.activity_max_attempts,
             review_timeout_hours=settings.review_timeout_hours,
+            author_thread_timeout_sec=thread_step_timeout_sec(
+                settings.author_thread_max_earlier, settings.author_thread_max_later
+            ),
         )
 
 
@@ -809,6 +829,11 @@ class ReviewWorkflow:
         try:
             if not await self._research_text_free(workflow_id):
                 return False
+            if workflow.patched(AUTHOR_THREAD_PATCH_ID):
+                # A query-only state, no command: histories without the
+                # patch never reach it
+                self._stage = "reading_thread"
+                await self._read_author_thread()
             self._stage = "planning"
             if not await self._plan_text_free(workflow_id):
                 return False
@@ -862,6 +887,36 @@ class ReviewWorkflow:
             f"{workflow_id}:store:skip", self._card_ref("skipped", skip_reason, evidence_skip_reason=True)
         )
         return False
+
+    async def _read_author_thread(self) -> None:
+        """The author's thread around the post, stored on the evidence for the
+        plan, the drafts and the card. The activity records a thread it could
+        not read (budget, X errors on its last attempt) and succeeds; a
+        failure it could not record (its last attempt timed out) leaves the
+        evidence without a thread, and the Review drafts as before. A removal
+        of the post fails it with PostRemoved, which ends the Review."""
+        input = self.input
+        try:
+            summary = await workflow.execute_activity(
+                "fetch_author_thread",
+                FetchAuthorThreadInput(
+                    post_id=input.post_id,
+                    idempotency_key=f"{input.post_id}:author_thread",
+                ),
+                # Up to max_earlier + max_later + 1 sequential X calls
+                start_to_close_timeout=timedelta(seconds=input.config.author_thread_timeout_sec),
+                retry_policy=RetryPolicy(maximum_attempts=input.config.activity_max_attempts),
+                result_type=AuthorThreadSummary,
+            )
+        except ActivityError as e:
+            if _is_post_removed(e):
+                raise
+            workflow.logger.warning("Author thread not read; drafting without it")
+            return
+        workflow.logger.info(
+            f"Author thread: {summary.status}, {summary.earlier_count} earlier, "
+            f"{summary.later_count} later, {summary.x_reads} X reads"
+        )
 
     async def _plan_text_free(self, workflow_id: str) -> bool:
         """issue #5's plan step; plan_reply writes the plan into the evidence."""

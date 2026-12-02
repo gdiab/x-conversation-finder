@@ -119,7 +119,7 @@ def _worker(env, x_client, agent=None):
         task_queue="test",
         workflows=[ReviewWorkflow],
         activities=[
-            x_acts.lookup_post,
+            x_acts.lookup_post, x_acts.fetch_author_thread,
             x_acts.check_followup,
             reply_acts.research_post,
             reply_acts.plan_reply,

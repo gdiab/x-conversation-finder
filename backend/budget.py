@@ -151,6 +151,7 @@ def reserve_x_budget(
     workflow_run_id: Optional[str] = None,
     activity_id: Optional[str] = None,
     attempt: Optional[int] = None,
+    call_index: Optional[int] = None,
 ) -> Tuple[float, str]:
     """
     Atomically reserve X API budget.
@@ -171,6 +172,10 @@ def reserve_x_budget(
     the previous attempt may have made the paid call before its completion was lost.
     `attempt` defaults to the current activity attempt (see _resolve_attempt).
     Pass the same `attempt` to reconcile_x_reads / release_x_reservation.
+    `call_index` keys each paid request of an attempt that makes several
+    (fetch_author_thread); None, as every other activity passes, keeps the
+    key it had before the parameter existed. Pass the same value to
+    reconcile_x_reads / release_x_reservation.
     
     Returns (cost in USD, reservation date YYYY-MM-DD).
     
@@ -190,7 +195,8 @@ def reserve_x_budget(
     keyed = bool(workflow_id and workflow_run_id and activity_id)
     if keyed:
         reservation_key = _reservation_key(
-            workflow_id, workflow_run_id, activity_id, _resolve_attempt(attempt), today, "x_reads"
+            workflow_id, workflow_run_id, activity_id, _resolve_attempt(attempt), today, "x_reads",
+            call_index,
         )
     
     db = get_db()
@@ -414,6 +420,7 @@ def reconcile_x_reads(
     activity_id: str,
     cost_per_read: float = None,
     attempt: Optional[int] = None,
+    call_index: Optional[int] = None,
 ) -> float:
     """
     Reconcile X budget after actual results known (R5-B1: two-way with idempotency).
@@ -438,7 +445,7 @@ def reconcile_x_reads(
     actual_cost = float(actual_cost_dec)
     # One identity for the reservation and its reconciliation (incl. UTC date)
     reconciliation_key = _reservation_key(
-        workflow_id, workflow_run_id, activity_id, attempt, reservation_date, "x_reads"
+        workflow_id, workflow_run_id, activity_id, attempt, reservation_date, "x_reads", call_index
     )
     
     db = get_db()
@@ -542,6 +549,7 @@ def release_x_reservation(
     activity_id: str,
     cost_per_read: float = None,
     attempt: Optional[int] = None,
+    call_index: Optional[int] = None,
 ) -> float:
     """Release an X reservation whose request returned no posts (issue #8).
 
@@ -559,6 +567,7 @@ def release_x_reservation(
         activity_id=activity_id,
         cost_per_read=cost_per_read,
         attempt=attempt,
+        call_index=call_index,
     )
 
 
