@@ -22,6 +22,7 @@ from backend.budget import (
 )
 from backend.config import get_settings
 from backend.activities.store_activities import post_removal_recorded
+from backend.search_errors import X_HTTP_STATUS_ERROR_TYPE
 from backend.skipped_accounts import (
     X_QUERY_MAX_CHARS,
     drop_skipped_authors,
@@ -260,8 +261,19 @@ class XActivities:
                     cost_per_read=settings.x_post_read_cost,
                     attempt=info.attempt,
                 )
+            if isinstance(e, httpx.HTTPStatusError):
+                # The SDK would report this only by class name; the watch
+                # needs the status to tell an X outage (5xx, keep polling)
+                # from a refused request (401, fail the watch). Retries are
+                # unchanged (retryable, as before).
+                raise ApplicationError(
+                    str(e),
+                    e.response.status_code,
+                    type=X_HTTP_STATUS_ERROR_TYPE,
+                    non_retryable=False,
+                ) from e
             raise
-        
+
         # Issue #48: X billed these posts too (they stay in billable_reads);
         # newest_id still advances past them, so the next search does not
         # return them again

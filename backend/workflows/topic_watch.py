@@ -22,6 +22,12 @@ from temporalio.exceptions import ActivityError, ApplicationError, WorkflowAlrea
 # instead of permanently failing the long-lived watch workflow.
 PAUSE_ON_BUDGET_EXCEEDED_PATCH_ID = "pause-on-budget-exceeded-v1"
 
+# Patch id: a transient search failure (network down, timeout, X 5xx/408/429;
+# backend/search_errors.py) is recorded and the watch searches again at its
+# next poll, instead of failing. A history recorded before this patch failed
+# at its first transient error, so replay takes the old path.
+CONTINUE_ON_TRANSIENT_SEARCH_ERROR_PATCH_ID = "continue-on-transient-search-error-v1"
+
 
 def _is_budget_exceeded(error: Exception) -> bool:
     """True when an activity failed with non-retryable BudgetExceeded."""
@@ -35,6 +41,7 @@ with workflow.unsafe.imports_passed_through():
     from backend.workflows.review import ReviewWorkflow, ReviewInput, ReviewConfig
     from temporalio.workflow import ParentClosePolicy
     from backend.config.confidence import CONFIDENCE_THRESHOLD
+    from backend.search_errors import describe_search_error, is_transient_search_error
 
 
 @dataclass(frozen=True)
@@ -76,6 +83,13 @@ class TopicWatchInput:
     # it to drafts that name the product. None for a watch started before
     # the field existed: its Reviews' drafts get no link.
     product_url: Optional[str] = None
+    # Failed searches in a row (transient errors only; a successful search
+    # resets it), the last one's error and its time (ISO 8601, UTC). Carried
+    # through Continue-As-New so the review app's warning survives it.
+    # Defaults for inputs recorded before the fields existed.
+    consecutive_search_failures: int = 0
+    last_search_error: Optional[str] = None
+    last_search_error_at: Optional[str] = None
     
     def __post_init__(self):
         """Default configs if not provided."""
@@ -105,6 +119,11 @@ class TopicWatchWorkflow:
     
     def __init__(self):
         self.stop_requested = False
+        self.consecutive_search_failures = 0
+        self.last_search_error: Optional[str] = None
+        self.last_search_error_at: Optional[str] = None
+        self.iteration: Optional[int] = None
+        self.poll_interval_hours: Optional[int] = None
     
     @workflow.run
     async def run(self, input: TopicWatchInput) -> str:
@@ -129,8 +148,13 @@ class TopicWatchWorkflow:
         
         seen_post_ids = input.seen_post_ids or []
         since_id = input.since_id
+        self.poll_interval_hours = poll_interval_hours
+        self.consecutive_search_failures = input.consecutive_search_failures
+        self.last_search_error = input.last_search_error
+        self.last_search_error_at = input.last_search_error_at
         
         for iteration in range(input.iteration, input.continue_as_new_after):
+            self.iteration = iteration
             if self.stop_requested:
                 workflow.logger.info("Stop requested, ending watch")
                 return "stopped"
@@ -155,6 +179,10 @@ class TopicWatchWorkflow:
                     retry_policy=RetryPolicy(maximum_attempts=input.config.activity_max_attempts),
                     result_type=SearchRecentOutput,
                 )
+                # A search that returned ends a run of failed searches
+                self.consecutive_search_failures = 0
+                self.last_search_error = None
+                self.last_search_error_at = None
                 
                 # issue #23: a result recorded before the change carries the
                 # posts themselves (and they were never stored): those
@@ -224,6 +252,17 @@ class TopicWatchWorkflow:
                     workflow.logger.warning(
                         f"Daily budget exceeded during search; pausing until next poll: {e.cause}"
                     )
+                elif is_transient_search_error(e) and workflow.patched(
+                    CONTINUE_ON_TRANSIENT_SEARCH_ERROR_PATCH_ID
+                ):
+                    self.consecutive_search_failures += 1
+                    self.last_search_error = describe_search_error(e)
+                    self.last_search_error_at = workflow.now().isoformat()
+                    workflow.logger.warning(
+                        f"Search failed with a transient error "
+                        f"({self.consecutive_search_failures} in a row); "
+                        f"searching again at the next poll: {self.last_search_error}"
+                    )
                 else:
                     workflow.logger.error(f"Search failed: {e}")
                     # Re-raise to fail the workflow - don't continue silently
@@ -265,9 +304,25 @@ class TopicWatchWorkflow:
                 product_aliases=input.product_aliases,
                 key_features=input.key_features,
                 product_url=input.product_url,
+                consecutive_search_failures=self.consecutive_search_failures,
+                last_search_error=self.last_search_error,
+                last_search_error_at=self.last_search_error_at,
             )
         )
     
+    @workflow.query
+    def get_status(self) -> dict:
+        """The watch's search health for the review app (GET /api/watches).
+        A query adds nothing to the history, so it needs no patch."""
+        return {
+            "iteration": self.iteration,
+            "poll_interval_hours": self.poll_interval_hours,
+            "consecutive_search_failures": self.consecutive_search_failures,
+            "last_search_error": self.last_search_error,
+            "last_search_error_at": self.last_search_error_at,
+            "stop_requested": self.stop_requested,
+        }
+
     @workflow.signal
     def stop(self):
         """Stop the watch loop."""
