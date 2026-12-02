@@ -80,8 +80,9 @@ def test_the_default_policy_rides_out_a_wake():
 
 def test_a_watch_recorded_before_the_fields_gets_the_policy():
     """A running watch's input has no search_* fields: it decodes to the
-    defaults, so the watch gets the policy at its next search, with no
-    restart."""
+    defaults, whose policy is the one the watch passes to its search
+    (test_a_wake_is_ridden_out_within_the_poll checks the scheduled
+    policy). So a running watch needs no restart."""
     history = WorkflowHistory.from_json(
         "watch:test:reliability_main_68fd00d_recovered",
         (FIXTURES / "topic_watch_history_main_68fd00d_recovered.json").read_text(),
@@ -275,12 +276,21 @@ async def test_an_unclassified_error_fails_at_once(make_topic_watch_input):
 
 @pytest.mark.asyncio
 async def test_a_rate_limit_waits_for_the_next_poll(make_topic_watch_input):
-    x = ScriptedX([429] * 6)
+    """A 429 is not retried within the poll; the watch counts it and the
+    next poll (1 h later) searches again and succeeds."""
+    x = ScriptedX([429])
     status, _ = await _run_watch(make_topic_watch_input, x, "watch:test:rate-limit")
     assert len(x.attempts) == 1
     assert status["consecutive_search_failures"] == 1
     assert status["last_search_error"].startswith("RateLimitError")
     assert _ledger_reads() == 0
+
+    x = ScriptedX([429])
+    status, _ = await _run_watch(
+        make_topic_watch_input, x, "watch:test:rate-limit-then-ok", until=timedelta(hours=1, minutes=10)
+    )
+    assert [attempt for attempt, _ in x.attempts] == [1, 1]  # one attempt per poll
+    assert status["consecutive_search_failures"] == 0 and status["last_search_error"] is None
 
 
 @pytest.mark.asyncio
