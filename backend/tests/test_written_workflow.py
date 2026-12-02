@@ -136,7 +136,7 @@ def _worker(env, x_client=None, agent=None, checker=None, draft_mode="written", 
         workflows=workflows or [ReviewWorkflow],
         activities=[
             x_acts.search_recent,
-            x_acts.lookup_post,
+            x_acts.lookup_post, x_acts.fetch_author_thread,
             x_acts.check_followup,
             reply.research_post,
             reply.plan_reply,
@@ -229,7 +229,8 @@ async def test_written_review_stores_a_card_with_the_per_sentence_check(make_rev
             assert len(checker.requests) == 1
             history = await handle.fetch_history()
             assert _scheduled(history) == [
-                "research_post", "plan_reply", "draft_reply", "check_written_draft", "store_card",
+                "research_post", "fetch_author_thread", "plan_reply", "draft_reply", "check_written_draft",
+                "store_card",
             ]
             await Replayer(workflows=[ReviewWorkflow]).replay_workflow(history)
 
@@ -306,7 +307,7 @@ async def test_two_failed_checks_skip_the_post_with_the_reasons(make_review_inpu
             assert draft["sentence_checks"][1]["verdict"] == "unsupported"
             assert _db_card(workflow_id)["status"] == "skipped"
             assert _scheduled(await handle.fetch_history()) == [
-                "research_post", "plan_reply",
+                "research_post", "fetch_author_thread", "plan_reply",
                 "draft_reply", "check_written_draft",
                 "draft_reply", "check_written_draft",
                 "store_card",

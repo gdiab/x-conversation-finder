@@ -484,8 +484,16 @@ def save_doc_in(db, workflow_id: str, post_id: str, slot: str, value: Any) -> bo
     if _write_blocked(db, workflow_id, db.get(ReviewDocDB, (workflow_id, slot)), writer):
         logger.info(f"Dropped a late attempt's write of {slot!r} ({workflow_id})")
         return False
+    data = to_json(value)
+    # A thread post whose removal is recorded is never written back, also by
+    # an activity that loaded the evidence before the removal
+    from backend.activities.store_activities import drop_removed_thread_posts
+
+    scrubbed = drop_removed_thread_posts(db, data)
+    if scrubbed is not None:
+        data = scrubbed
     db.merge(ReviewDocDB(
-        workflow_id=workflow_id, slot=slot, post_id=post_id, data=to_json(value), updated_at=_now(),
+        workflow_id=workflow_id, slot=slot, post_id=post_id, data=data, updated_at=_now(),
         **_writer_fields(writer),
     ))
     return True

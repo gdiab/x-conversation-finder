@@ -109,6 +109,9 @@ def evidence_to_dict(evidence: Evidence) -> Dict[str, Any]:
         "reply_fit": asdict(evidence.reply_fit) if evidence.reply_fit else None,
         **reply_plan_card_fields(evidence),  # issue #5
         **draft_mode_card_fields(evidence),  # issue #12
+        # The author's thread around the post; absent on cards without one,
+        # so their stored shape is unchanged
+        **({"author_thread": asdict(evidence.author_thread)} if evidence.author_thread else {}),
     }
 
 

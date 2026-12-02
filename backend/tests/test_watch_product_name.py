@@ -242,7 +242,7 @@ def _watch_worker(env, draft_mode):
         task_queue="test",
         workflows=[TopicWatchWorkflow, ReviewWorkflow],
         activities=[
-            x_acts.search_recent, x_acts.lookup_post, x_acts.check_followup,
+            x_acts.search_recent, x_acts.lookup_post, x_acts.fetch_author_thread, x_acts.check_followup,
             reply.research_post, reply.plan_reply, reply.draft_reply, check.check_written_draft,
             claim_gate, verify_edited_text, store_card, update_card,
         ],

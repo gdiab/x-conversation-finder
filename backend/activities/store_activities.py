@@ -265,6 +265,24 @@ def _redact_draft(draft: Dict[str, Any], materials: Any) -> Dict[str, Any]:
     return redacted
 
 
+def redact_plan_text(plan: Dict[str, Any], keep_target_point: bool) -> Dict[str, Any]:
+    """A copy of a stored reply plan without the text its model wrote: the
+    mention reason, a reply_type that is not one of the known values, and
+    the target point unless `keep_target_point` (code checked it is the
+    matched post's own text). The validation errors are code-written and
+    never echo model text."""
+    from backend.models.reply_plan import REPLY_TYPES
+
+    redacted = dict(plan)
+    keys = ("mention_product_reason",) if keep_target_point else ("target_point", "mention_product_reason")
+    for key in keys:
+        if redacted.get(key):
+            redacted[key] = POST_TEXT_REMOVED
+    if redacted.get("reply_type") and redacted["reply_type"] not in REPLY_TYPES:
+        redacted["reply_type"] = POST_TEXT_REMOVED
+    return redacted
+
+
 def redact_post_text_copies(evidence_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Return a copy of a card's evidence dict with every copy of the post text removed.
 
@@ -283,10 +301,11 @@ def redact_post_text_copies(evidence_data: Optional[Dict[str, Any]]) -> Dict[str
     - issue #12: a written draft's text, its sentence checks' sentences and
       reasons, and the drafter's hints (_redact_draft). The card's edited-text
       results live outside the evidence: redact_removed_card covers them.
+    - the author's thread around the post (author_thread): the author's other
+      posts, with their text and URLs (which hold the author's handle), go
+      as a whole; only the status stays, marked removed.
     Pure and deterministic (the workflow calls it from a query).
     """
-    from backend.models.reply_plan import REPLY_TYPES
-
     evidence_data = dict(evidence_data or {})
     for key in ("why_it_fits", "matched_topic"):
         if evidence_data.get(key):
@@ -314,13 +333,7 @@ def redact_post_text_copies(evidence_data: Optional[Dict[str, Any]]) -> Dict[str
         }
     reply_plan = evidence_data.get("reply_plan")
     if isinstance(reply_plan, dict):
-        redacted = dict(reply_plan)
-        for key in ("target_point", "mention_product_reason"):
-            if redacted.get(key):
-                redacted[key] = POST_TEXT_REMOVED
-        if redacted.get("reply_type") and redacted["reply_type"] not in REPLY_TYPES:
-            redacted["reply_type"] = POST_TEXT_REMOVED
-        evidence_data["reply_plan"] = redacted
+        evidence_data["reply_plan"] = redact_plan_text(reply_plan, keep_target_point=False)
     if isinstance(evidence_data.get("draft"), dict):
         draft = _redact_draft(evidence_data["draft"], evidence_data.get("founder_materials"))
         if passages_unverified and draft.get("text"):
@@ -328,7 +341,18 @@ def redact_post_text_copies(evidence_data: Optional[Dict[str, Any]]) -> Dict[str
         evidence_data["draft"] = draft
     if evidence_data.get("skip_reason"):
         evidence_data["skip_reason"] = redact_skip_reason(evidence_data["skip_reason"])
+    if "author_thread" in evidence_data:
+        evidence_data["author_thread"] = redact_author_thread(evidence_data["author_thread"])
     return evidence_data
+
+
+def redact_author_thread(thread: Any) -> Optional[Dict[str, Any]]:
+    """An evidence's author_thread after a removal: no post of the thread is
+    kept (their text and URLs), only that a thread was there. An allowlist,
+    so a field added later is dropped until listed here."""
+    if not isinstance(thread, dict):
+        return None
+    return {"status": thread.get("status"), "earlier": [], "later": [], "text_removed": True}
 
 
 def redact_removed_card(card: Dict[str, Any]) -> Dict[str, Any]:
@@ -687,6 +711,9 @@ def _store_card_in_transaction(input: StoreCardInput, make_current: bool) -> boo
                 card_db.status = existing.status
                 card_db.skip_reason = existing.skip_reason
         
+        # A thread post removed meanwhile is not written back
+        scrub_card_thread(db, card_db)
+
         # Use INSERT...ON CONFLICT (B3)
         # SQLAlchemy's merge() provides upsert-like behavior
         db.merge(card_db)
@@ -837,6 +864,8 @@ def _update_card_in_transaction(input: UpdateCardInput) -> bool:
         
         if (card_db.post_data or {}).get("text_removed"):
             _redact_removed_card_db(card_db)
+        # A thread post removed meanwhile is not written back
+        scrub_card_thread(db, card_db)
         
         db.commit()
         return True
@@ -1052,6 +1081,118 @@ def redact_recorded_removals() -> RecordedRemovals:
     return RecordedRemovals(changed=changed, checkpoint_pending=pending)
 
 
+def drop_thread_posts(evidence_data: Any, removed_ids: Any) -> Optional[Dict[str, Any]]:
+    """An evidence dict without the posts of `removed_ids` in its
+    author_thread, or None when none of them is in it.
+
+    The side that lost a post is marked incomplete, so the card and the
+    prompts say the thread is missing a post. The plan and the drafts were
+    written by models that read the thread, so the text they wrote can
+    repeat the removed post: the plan's reason and the draft are redacted as
+    for a removal of the post itself (_redact_draft: a written draft's text,
+    its checks and hints, a founder edit, the gate details). The target
+    point stays: code verified it is the matched post's own text.
+    """
+    if not isinstance(evidence_data, dict):
+        return None
+    thread = evidence_data.get("author_thread")
+    if not isinstance(thread, dict):
+        return None
+    removed = {str(i) for i in removed_ids}
+    changed = dict(thread)
+    found = False
+    for side, complete in (("earlier", "earlier_complete"), ("later", "later_complete")):
+        posts = thread.get(side)
+        if not isinstance(posts, list):
+            continue
+        kept = [p for p in posts if not (isinstance(p, dict) and str(p.get("id")) in removed)]
+        if len(kept) != len(posts):
+            changed[side] = kept
+            changed[complete] = False
+            found = True
+    if not found:
+        return None
+    result = {**evidence_data, "author_thread": changed}
+    plan = result.get("reply_plan")
+    if isinstance(plan, dict):
+        # Code checked the target point against the matched post only when
+        # the plan passed; a rejected plan's target point, like its other
+        # model text, may quote the thread
+        result["reply_plan"] = redact_plan_text(plan, keep_target_point=not result.get("reply_plan_errors"))
+    if isinstance(result.get("draft"), dict):
+        result["draft"] = _redact_draft(result["draft"], result.get("founder_materials"))
+    if result.get("skip_reason"):
+        result["skip_reason"] = redact_skip_reason(result["skip_reason"])
+    return result
+
+
+def thread_post_ids(evidence_data: Any) -> List[str]:
+    thread = evidence_data.get("author_thread") if isinstance(evidence_data, dict) else None
+    if not isinstance(thread, dict):
+        return []
+    return [
+        str(p.get("id"))
+        for side in ("earlier", "later")
+        for p in (thread.get(side) if isinstance(thread.get(side), list) else [])
+        if isinstance(p, dict) and p.get("id") is not None
+    ]
+
+
+def drop_removed_thread_posts(db, evidence_data: Any) -> Optional[Dict[str, Any]]:
+    """drop_thread_posts for every thread post whose removal is recorded.
+    Every write of evidence that can hold a thread calls it inside its write
+    transaction (save_doc_in, the card writes), so an activity that loaded
+    the evidence before a removal cannot write the removed post back."""
+    from backend import review_docs
+
+    removed = [i for i in thread_post_ids(evidence_data) if review_docs._post_removed(db, i)]
+    return drop_thread_posts(evidence_data, removed) if removed else None
+
+
+def _drop_card_thread_posts(card: ReviewCardDB, evidence: Dict[str, Any]) -> None:
+    """Store a card's evidence after thread posts were dropped; a founder's
+    edit results quote the draft and go with it, as in redact_removed_card."""
+    card.evidence_data = evidence
+    flag_modified(card, "evidence_data")
+    # A failed-check skip reason quotes the draft
+    card.skip_reason = redact_skip_reason(card.skip_reason)
+    for key, redact in (
+        ("edited_text_gate_results", redact_edit_results),
+        ("post_anyway_failing_sentences", redact_failing_sentences),
+    ):
+        value = getattr(card, key)
+        if value:
+            setattr(card, key, redact(value))
+            flag_modified(card, key)
+
+
+def scrub_card_thread(db, card: ReviewCardDB) -> None:
+    """A card write's check for thread posts whose removal is recorded."""
+    evidence = drop_removed_thread_posts(db, card.evidence_data)
+    if evidence is not None:
+        _drop_card_thread_posts(card, evidence)
+
+
+def remove_thread_copies(db, post_id: str) -> None:
+    """Removal duty for a post that is also part of other posts' author
+    threads: inside delete_post_text's transaction, drop it from every
+    stored card's evidence and every working document that holds a thread
+    (the evidence slot and each draft attempt's copy of it)."""
+    from backend.database import ReviewDocDB
+
+    has_thread = func.json_extract(ReviewCardDB.evidence_data, "$.author_thread").isnot(None)
+    for card in db.query(ReviewCardDB).filter(has_thread):
+        evidence = drop_thread_posts(card.evidence_data, [post_id])
+        if evidence is not None:
+            _drop_card_thread_posts(card, evidence)
+    doc_has_thread = func.json_extract(ReviewDocDB.data, "$.author_thread").isnot(None)
+    for doc in db.query(ReviewDocDB).filter(doc_has_thread):
+        data = drop_thread_posts(doc.data, [post_id])
+        if data is not None:
+            doc.data = data
+            flag_modified(doc, "data")
+
+
 def _remove_card_post_text(card_db: ReviewCardDB) -> None:
     """Replace a stored card's post text, author and URL, and every copy of
     the text on the card."""
@@ -1099,6 +1240,8 @@ def _delete_post_text_in_transaction(input: DeletePostTextInput) -> bool:
         post_id = input.post_id or ((card_db.post_data or {}).get("id") if card_db else None)
         if post_id:
             remove_post_docs(db, post_id, [c.workflow_id for c in cards])
+            # The post may also be stored in other posts' author threads
+            remove_thread_copies(db, post_id)
         
         db.commit()
     finally:

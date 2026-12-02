@@ -460,7 +460,7 @@ async def _run_review(agent, make_review_input, x_activities, post, suffix):
             task_queue="test",
             workflows=[ReviewWorkflow],
             activities=[
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -545,7 +545,7 @@ async def test_passing_post_is_drafted(make_review_input, x_activities):
             task_queue="test",
             workflows=[ReviewWorkflow],
             activities=[
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -642,7 +642,7 @@ async def test_legacy_research_result_without_reply_fit_is_not_drafted(make_revi
             task_queue="test",
             workflows=[ReviewWorkflow],
             activities=[legacy_research_post, plan_reply, draft_reply, claim_gate, store_card, update_card,
-                        x_activities.lookup_post, x_activities.check_followup],
+                        x_activities.lookup_post, x_activities.fetch_author_thread, x_activities.check_followup],
         ):
             handle = await env.client.start_workflow(
                 ReviewWorkflow.run,

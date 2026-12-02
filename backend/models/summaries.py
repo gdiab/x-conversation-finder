@@ -74,3 +74,17 @@ class PostLookup:
     # no account was asked about or the X client reports no author. The
     # author's handle itself stays out of the history (issue #23).
     by_author_account: Optional[bool] = None
+
+
+@dataclass
+class AuthorThreadSummary:
+    """fetch_author_thread: the thread is stored on the Review's evidence.
+
+    status is one of backend.models.evidence THREAD_*; the counts say how
+    many of the author's posts before and after the matched post were kept.
+    """
+
+    status: str = ""
+    earlier_count: int = 0
+    later_count: int = 0
+    x_reads: int = 0

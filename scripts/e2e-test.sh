@@ -21,7 +21,7 @@ e2e_start_stack
 echo "=== E2E Flow Execution ==="
 echo ""
 
-ACCOUNT=e2e-test
+ACCOUNT=e2e_test
 # The fake X client's post 1001 matches the query; its founder reply 9999 is
 # mapped to conversation 1001, and the fixtures hold two replies to 9999.
 # The brief answers the post's question (eventual consistency), so the

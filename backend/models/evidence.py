@@ -133,6 +133,59 @@ class ReplyFit:
 # --- end issue #4 block ---
 
 
+# --- The author's thread around the post (self-contained block) ---
+# status of Evidence.author_thread
+THREAD_READ = "read"  # the author's posts around this one were read (maybe none found)
+THREAD_NOT_IN_THREAD = "not_in_thread"  # nothing suggests a thread by the author: no X read
+THREAD_NOT_READ = "not_read"  # the read failed or the X budget refused it; drafted without
+THREAD_OFF = "off"  # AUTHOR_THREAD_ENABLED=false: not looked for, no X read; the card shows nothing
+
+
+@dataclass
+class ThreadPost:
+    """One post of the author's own thread around the matched post.
+
+    Its author is the matched post's author (only those posts are kept), so
+    no author fields are repeated. The text is the post's whole text
+    (note_tweet for a long post)."""
+
+    id: str
+    text: str
+    created_at: str = ""
+    url: str = ""
+
+
+@dataclass
+class AuthorThread:
+    """The matched post's place in a thread written by its own author.
+
+    earlier: the author's posts the matched post replies to, up the chain of
+    self-replies, oldest first. later: the author's own follow-ups that
+    continue the thread from the matched post (each replies to the matched
+    post or to a kept follow-up), oldest first. Written by the
+    fetch_author_thread activity (backend/author_thread.py), which keeps
+    every read inside the X budget and the caps there.
+    """
+
+    status: str = THREAD_NOT_IN_THREAD
+    earlier: List[ThreadPost] = field(default_factory=list)
+    later: List[ThreadPost] = field(default_factory=list)
+    # False when the thread may go on past what was kept: a cap stopped the
+    # walk, a post up the chain is gone, an X error or budget refusal
+    # stopped the side, the post is older than recent search's window, or
+    # the prompt budget left posts out
+    earlier_complete: bool = True
+    later_complete: bool = True
+    # THREAD_NOT_READ: the error's type name (code-written, never X's message)
+    not_read_reason: Optional[str] = None
+    # "earlier: <type>" / "later: <type>" for each side an error stopped
+    # (code-written type names only)
+    read_errors: List[str] = field(default_factory=list)
+    x_reads: int = 0  # posts X returned (and billed) for this thread
+    rule_version: str = ""
+# --- end author thread block ---
+
+
 @dataclass
 class Evidence:
     """Evidence trail for a post."""
@@ -169,6 +222,11 @@ class Evidence:
     # (the edit box counts the link as the check does). None for a watch
     # started without one, and on cards drafted before the field existed.
     product_url: Optional[str] = None
+    # The author's own thread around the post, read after research and
+    # before the plan (Reviews started with only a post id). The plan and
+    # drafts see it as context; the card shows it. None on cards researched
+    # before the step existed, and on Reviews whose input carries the post.
+    author_thread: Optional[AuthorThread] = None
     
     def compute_confidence(self) -> float:
         """

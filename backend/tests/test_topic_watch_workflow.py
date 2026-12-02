@@ -28,7 +28,7 @@ async def test_topic_watch_workflow_single_iteration(make_topic_watch_input, x_a
             workflows=[TopicWatchWorkflow, ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -66,9 +66,12 @@ async def test_topic_watch_searches_before_first_sleep(make_topic_watch_input, r
             super().__init__()
             self.search_calls = 0
 
-        async def search_recent(self, *args, **kwargs):
-            self.search_calls += 1
-            return await super().search_recent(*args, **kwargs)
+        async def search_recent(self, query, *args, **kwargs):
+            # The watch's searches only: a Review's author-thread search
+            # (in_reply_to_tweet_id:...) is not one
+            if not query.startswith("in_reply_to_tweet_id:"):
+                self.search_calls += 1
+            return await super().search_recent(query, *args, **kwargs)
 
     x_client = CountingXClient()
     x_acts = XActivities(x_client)
@@ -80,7 +83,7 @@ async def test_topic_watch_searches_before_first_sleep(make_topic_watch_input, r
             workflows=[TopicWatchWorkflow, ReviewWorkflow],
             activities=[
                 x_acts.search_recent,
-                x_acts.lookup_post,
+                x_acts.lookup_post, x_acts.fetch_author_thread,
                 x_acts.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -130,7 +133,7 @@ async def test_topic_watch_workflow_spawns_reviews(make_topic_watch_input, x_act
             workflows=[TopicWatchWorkflow, ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -173,7 +176,7 @@ async def test_topic_watch_workflow_continue_as_new(make_topic_watch_input, x_ac
             workflows=[TopicWatchWorkflow, ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -218,7 +221,7 @@ async def test_topic_watch_actually_triggers_continue_as_new(make_topic_watch_in
             workflows=[TopicWatchWorkflow, ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -301,7 +304,7 @@ async def test_topic_watch_duplicate_post_skipped(make_topic_watch_input, x_acti
             workflows=[TopicWatchWorkflow, ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,
@@ -421,7 +424,7 @@ async def test_second_watch_skips_post_another_watch_already_reviews(make_topic_
             workflows=[TopicWatchWorkflow, ReviewWorkflow],
             activities=[
                 x_activities.search_recent,
-                x_activities.lookup_post,
+                x_activities.lookup_post, x_activities.fetch_author_thread,
                 x_activities.check_followup,
                 reply_activities.research_post,
                 reply_activities.plan_reply,

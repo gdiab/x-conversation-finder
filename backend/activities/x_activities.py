@@ -1,15 +1,18 @@
 """X API activities with injected client."""
 
 import asyncio
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Optional, List, Union
 
 import httpx
 from temporalio import activity
 
-from backend.models import Post
-from backend.models.summaries import PostLookup
-from backend.ports import XClientPort
+from backend.models import Evidence, Post
+from backend.models.evidence import THREAD_OFF, AuthorThread
+from backend.models.summaries import AuthorThreadSummary, PostLookup
+from backend.ports import SearchResult, XClientPort
+from backend import review_docs
 from backend.budget import (
     reserve_x_budget,
     reconcile_x_reads,
@@ -113,6 +116,26 @@ class CheckFollowupInput:
     store_on_card: bool = False
 
 
+def _store_author_thread(workflow_id: str, post_id: str, thread: AuthorThread, what: str) -> None:
+    """Store the thread on the Review's evidence. save_doc_in drops, in this
+    write transaction, a thread post whose removal was recorded while the
+    thread was read (delete_post_text takes the same lock, and drops it
+    from threads already stored), and marks its side incomplete."""
+    from sqlalchemy import text as sql_text
+    from backend.database import get_db
+
+    with review_docs.text_safe_db_errors():
+        db = get_db()
+        try:
+            db.execute(sql_text("BEGIN IMMEDIATE"))
+            evidence = review_docs.load_doc_in(db, workflow_id, post_id, review_docs.EVIDENCE_SLOT, Evidence)
+            evidence.author_thread = thread
+            review_docs.save_doc_in(db, workflow_id, post_id, review_docs.EVIDENCE_SLOT, evidence)
+            db.commit()
+        finally:
+            db.close()
+
+
 def _normalize_handle(handle: str) -> str:
     return (handle or "").strip().lstrip("@").lower()
 
@@ -124,6 +147,14 @@ def _is_by_account(post: Post, account: str) -> Optional[bool]:
     if not account or not author:
         return None
     return author == account
+
+
+@dataclass
+class FetchAuthorThreadInput:
+    """Input for fetch_author_thread (a Review started with only a post id)."""
+
+    post_id: str
+    idempotency_key: str
 
 
 @dataclass
@@ -466,6 +497,135 @@ class XActivities:
             return len(posts)
         return posts
     
+    @activity.defn(name="fetch_author_thread")
+    @review_docs.text_free_activity(lambda input: True)
+    async def fetch_author_thread(self, input: FetchAuthorThreadInput) -> AuthorThreadSummary:
+        """Read the author's own thread around the post and store it on the
+        Review's evidence (backend/author_thread.py says what is read).
+
+        Budget: each X call of an attempt reserves its own reads (keyed by
+        call index) and settles them like lookup_post and search_recent: a
+        lookup counts 1 read when it returns the post, a search the posts X
+        returned; a request X refused, or that found the post gone, is
+        released. A post whose removal is recorded is gone without a read.
+
+        The Review drafts with or without the thread. An X error or a budget
+        refusal stops only the side it happens on (backend/author_thread.py):
+        that side keeps what it read and is marked incomplete, the other side
+        is still read, and the activity succeeds without a retry, so no read
+        is paid twice. A thread with nothing read is stored as
+        THREAD_NOT_READ with the error's type. Only PostRemoved (the target
+        post's own removal) fails it; a database error fails the attempt and
+        Temporal retries it (reading again, as every activity does).
+        """
+        from backend.author_thread import ThreadReadError, read_author_thread
+
+        info = activity.info()
+        settings = get_settings()
+        workflow_id = info.workflow_id
+        what = "not reading its thread"
+        post = await asyncio.to_thread(review_docs.load_post, input.post_id, what)
+        if not settings.author_thread_enabled:
+            thread = AuthorThread(status=THREAD_OFF)
+        else:
+            call_indexes = iter(range(1, 1000))
+            billed = [0]
+
+            async def lookup(post_id: str) -> Optional[Post]:
+                if await asyncio.to_thread(post_removal_recorded, post_id):
+                    return None
+                found = await self._metered_x_call(
+                    info, settings, next(call_indexes), 1,
+                    lambda: self._x_client.lookup_post(post_id),
+                    lambda result: 1 if result is not None else 0,
+                )
+                billed[0] += 1 if found is not None else 0
+                return found
+
+            async def search(query: str, since_id: Optional[str], max_results: int) -> SearchResult:
+                result = await self._metered_x_call(
+                    info, settings, next(call_indexes), self._x_client.billable_max_results(max_results),
+                    lambda: self._x_client.search_recent(query=query, since_id=since_id, max_results=max_results),
+                    lambda result: result.billable_reads,
+                )
+                billed[0] += result.billable_reads
+                # A returned post whose removal is recorded is dropped when the
+                # thread is stored (_store_author_thread), which marks its side
+                return result
+
+            thread = await read_author_thread(
+                post,
+                lookup,
+                search,
+                max_earlier=settings.author_thread_max_earlier,
+                max_later=settings.author_thread_max_later,
+                max_chars=settings.author_thread_max_chars,
+                now=datetime.now(timezone.utc),
+                # Only a failed or refused X request stops a side; anything
+                # else (PostRemoved, a database error) fails the attempt
+                fatal=lambda e: not isinstance(e, ThreadReadError),
+            )
+            thread.x_reads = billed[0]
+            if thread.read_errors:
+                activity.logger.warning(f"Author thread of post {post.id} read in part: {thread.read_errors}")
+
+        await asyncio.to_thread(_store_author_thread, workflow_id, post.id, thread, what)
+        activity.logger.info(
+            f"Author thread of post {post.id}: {thread.status}, {len(thread.earlier)} earlier, "
+            f"{len(thread.later)} later, {thread.x_reads} X reads"
+        )
+        return AuthorThreadSummary(
+            status=thread.status,
+            earlier_count=len(thread.earlier),
+            later_count=len(thread.later),
+            x_reads=thread.x_reads,
+        )
+
+    async def _metered_x_call(self, info, settings, call_index, reserved_reads, call, billable):
+        """One paid X request of fetch_author_thread: reserve, call, settle.
+
+        The same rules as search_recent and lookup_post (issues #8, #17),
+        keyed by call_index so each request of the attempt has its own
+        reservation. A budget refusal or a failed X request is raised as
+        ThreadReadError (it stops only its side of the thread); a database
+        error while reserving, releasing or settling is raised as it is, and
+        fails the attempt."""
+        from backend.author_thread import ThreadReadError
+
+        keys = dict(
+            workflow_id=info.workflow_id,
+            workflow_run_id=info.workflow_run_id,
+            activity_id=info.activity_id,
+            cost_per_read=settings.x_post_read_cost,
+            attempt=info.attempt,
+            call_index=call_index,
+        )
+        try:
+            _, reservation_date = await asyncio.to_thread(
+                reserve_x_budget, reads_needed=reserved_reads, **keys
+            )
+        except BudgetExceeded as e:
+            raise ThreadReadError(e) from e
+        try:
+            result = await call()
+        except Exception as e:
+            if x_billed_nothing(e):
+                await asyncio.to_thread(
+                    release_x_reservation,
+                    reserved_reads=reserved_reads,
+                    reservation_date=reservation_date,
+                    **keys,
+                )
+            raise ThreadReadError(e) from e
+        await asyncio.to_thread(
+            reconcile_x_reads,
+            reserved_reads=reserved_reads,
+            actual_reads=billable(result),
+            reservation_date=reservation_date,
+            **keys,
+        )
+        return result
+
     @activity.defn(name="notify")
     async def notify(self, input: NotifyInput) -> None:
         """
