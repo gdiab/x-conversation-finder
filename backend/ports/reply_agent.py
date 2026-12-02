@@ -70,6 +70,7 @@ class ReplyAgentPort(ABC):
         evidence: Evidence,
         idempotency_key: str,
         feedback: Optional[List[str]] = None,
+        written: bool = False,
     ) -> ReplyPlan:
         """
         Plan the reply before drafting (issue #5).
@@ -81,7 +82,10 @@ class ReplyAgentPort(ABC):
         plan is re-requested. Adapters must not raise on malformed model output:
         return what was parsed (unknown or missing values as ""/None) so that
         validation records the reasons. Output cut off at the max output tokens
-        is a configuration error and may raise (issue #8).
+        is a configuration error and may raise (issue #8). `written` is true
+        when the Review drafts in written mode: product claims there come
+        only from the brief, so the plan must not describe the product with
+        the poster's own approach.
         """
         pass
     
