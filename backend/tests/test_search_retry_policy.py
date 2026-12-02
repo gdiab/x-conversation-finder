@@ -379,6 +379,42 @@ async def test_a_failure_after_x_answered_stops_at_the_limit(make_topic_watch_in
     assert _ledger_reads() == 3  # each attempt settled to the 1 post X returned
 
 
+@pytest.mark.asyncio
+async def test_a_failed_release_does_not_hide_a_permanent_error(make_topic_watch_input, monkeypatch):
+    """X refuses the token (401) and releasing the reservation fails: the 401
+    still fails the watch at once, not a database error that would be retried."""
+    import backend.activities.x_activities as x_activities
+
+    def failing_release(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(x_activities, "release_x_reservation", failing_release)
+    x = ScriptedX([401] * 6)
+    failure, _ = await _run_watch(make_topic_watch_input, x, "watch:test:release-fails")
+    assert isinstance(failure, WorkflowFailureError)
+    assert len(x.attempts) == 1
+    cause = failure.cause.cause
+    assert cause.type == X_HTTP_STATUS_ERROR_TYPE and cause.details == (401,)
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_ledger_stops_retrying_without_failing_the_watch(make_topic_watch_input, monkeypatch):
+    """A wake's DNS error (free, so the ledger is not read), then the ledger
+    cannot be read before the retry: the search stops for this poll (as
+    _billed_attempts_used_up does), and the watch records a failed search
+    instead of failing."""
+    import backend.activities.x_activities as x_activities
+
+    def failing_count(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(x_activities, "count_possibly_billed_x_attempts", failing_count)
+    x = ScriptedX([_dns_error()] * 6)
+    status, _ = await _run_watch(make_topic_watch_input, x, "watch:test:ledger-unreadable")
+    assert len(x.attempts) == 1
+    assert status["consecutive_search_failures"] == 1
+
+
 # ---------- replay ----------
 
 RECOVERED = ("topic_watch_history_main_68fd00d_recovered.json", "watch:test:reliability_main_68fd00d_recovered")

@@ -276,10 +276,21 @@ class XActivities:
         if info.attempt > 1:
             # Earlier attempts that timed out or whose worker stopped could
             # not apply the limit themselves (see _billed_attempts_used_up)
-            billed = await asyncio.to_thread(
-                count_possibly_billed_x_attempts,
-                info.workflow_id, info.workflow_run_id, info.activity_id,
-            )
+            # Same rule as _billed_attempts_used_up: if the ledger cannot be
+            # read, stop rather than risk paying again
+            try:
+                billed = await asyncio.to_thread(
+                    count_possibly_billed_x_attempts,
+                    info.workflow_id, info.workflow_run_id, info.activity_id,
+                )
+            except Exception as count_error:
+                activity.logger.error(f"Could not count this search's billed attempts: {count_error!r}")
+                raise ApplicationError(
+                    "Not searching again in this poll: could not count earlier attempts "
+                    f"that may have cost X reads ({count_error!r})",
+                    type=SEARCH_RETRIES_STOPPED_TYPE,
+                    non_retryable=True,
+                ) from count_error
             if billed >= SEARCH_MAX_BILLED_ATTEMPTS:
                 raise ApplicationError(
                     f"Not searching again in this poll: {billed} earlier attempts "
@@ -310,16 +321,24 @@ class XActivities:
         except Exception as e:
             released = x_billed_nothing(e)
             if released:
-                await asyncio.to_thread(
-                    release_x_reservation,
-                    reserved_reads=reserved_reads,
-                    reservation_date=reservation_date,
-                    workflow_id=info.workflow_id,
-                    workflow_run_id=info.workflow_run_id,
-                    activity_id=info.activity_id,
-                    cost_per_read=settings.x_post_read_cost,
-                    attempt=info.attempt,
-                )
+                # A failed release must not replace the X error: the error's
+                # class decides whether the search is retried and whether the
+                # watch fails. The reservation then stays held, so this
+                # attempt counts as one that may have cost reads.
+                try:
+                    await asyncio.to_thread(
+                        release_x_reservation,
+                        reserved_reads=reserved_reads,
+                        reservation_date=reservation_date,
+                        workflow_id=info.workflow_id,
+                        workflow_run_id=info.workflow_run_id,
+                        activity_id=info.activity_id,
+                        cost_per_read=settings.x_post_read_cost,
+                        attempt=info.attempt,
+                    )
+                except Exception as release_error:
+                    activity.logger.error(f"Could not release the X reservation: {release_error!r}")
+                    released = False
             error: BaseException = e
             if isinstance(e, httpx.HTTPStatusError):
                 # The SDK would report this only by class name; the watch
