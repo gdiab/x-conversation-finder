@@ -197,8 +197,9 @@ def _dns_error():
 
 
 async def _run_watch(make_topic_watch_input, x: ScriptedX, workflow_id, *, config=None, until=timedelta(minutes=10)):
-    """Start a watch on the real search activity, let its first poll finish
-    and return (handle, status or the failure)."""
+    """Start a watch on the real search activity, advance time by `until`
+    and return (outcome, history): outcome is the watch's get_status answer
+    (the watch is then stopped) or the WorkflowFailureError it failed with."""
     client = HttpXClient("synthetic-token")
     client._client = httpx.AsyncClient(transport=httpx.MockTransport(x.handler))
     activities = XActivities(client)
