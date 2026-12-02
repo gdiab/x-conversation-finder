@@ -663,6 +663,8 @@ export interface WatchSearchStatus {
   last_search_error_at: string | null;
   /** ISO 8601, UTC: the last search was refused by the daily X budget */
   budget_paused_at: string | null;
+  /** the budget's refusal, e.g. "BudgetExceeded: Budget kill switch enabled in database" */
+  budget_pause_reason: string | null;
   stop_requested: boolean;
 }
 

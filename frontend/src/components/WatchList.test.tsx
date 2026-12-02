@@ -27,6 +27,7 @@ function watch(overrides: Partial<Watch> = {}): Watch {
       last_search_error: null,
       last_search_error_at: null,
       budget_paused_at: null,
+      budget_pause_reason: null,
       stop_requested: false,
     },
     status_error: null,
@@ -48,6 +49,7 @@ function failing(failures: number, warning: boolean): Watch {
       last_search_error: 'ConnectError: [Errno 8] nodename nor servname provided',
       last_search_error_at: '2026-12-02T16:36:19+00:00',
       budget_paused_at: null,
+      budget_pause_reason: null,
       stop_requested: false,
     },
   });
@@ -110,6 +112,10 @@ describe('WatchList', () => {
 
     const item = await row(/agents \(founder\)/);
     expect(within(item).getByText(/Search health unknown: The watch did not answer in time/)).toBeInTheDocument();
+    // not shown as healthy: it may not be searching
+    expect(within(item).getByText('Health unknown')).toBeInTheDocument();
+    expect(within(item).queryByText('Running')).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 2, name: /1 need attention/ })).toBeInTheDocument();
   });
 
   it('shows a load error and loads again on Refresh', async () => {
@@ -165,13 +171,19 @@ describe('WatchList', () => {
     const base = watch();
     listMock.mockResolvedValue(listOf(watch({
       budget_paused: true,
-      status: { ...base.status!, budget_paused_at: '2026-12-02T15:00:00+00:00' },
+      status: {
+        ...base.status!,
+        budget_paused_at: '2026-12-02T15:00:00+00:00',
+        budget_pause_reason: 'BudgetExceeded: Budget kill switch enabled in database',
+      },
     })));
     render(<WatchList />);
 
     const item = await row(/agents \(founder\)/);
-    expect(within(item).getByText('Budget used up')).toBeInTheDocument();
-    expect(within(item).getByText(/daily X budget was used up/)).toBeInTheDocument();
+    expect(within(item).getByText('Budget refused')).toBeInTheDocument();
+    // the reason, and no promise that a kill switch resets by itself
+    expect(within(item).getByText(/Budget kill switch enabled in database/)).toBeInTheDocument();
+    expect(within(item).getByText(/the kill switch stays on until it is turned off/)).toBeInTheDocument();
     expect(within(item).queryByText(/searches failed/)).not.toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 2, name: /1 need attention/ })).toBeInTheDocument();
   });

@@ -94,6 +94,9 @@ class TopicWatchInput:
     # UTC); cleared by a successful search. Not a failed search, but the
     # watch finds nothing until the budget resets, so the app shows it.
     budget_paused_at: Optional[str] = None
+    # The budget's refusal message: a daily cap or the kill switch (which
+    # stays on until cleared), so the app does not promise a reset
+    budget_pause_reason: Optional[str] = None
     
     def __post_init__(self):
         """Default configs if not provided."""
@@ -127,6 +130,7 @@ class TopicWatchWorkflow:
         self.last_search_error: Optional[str] = None
         self.last_search_error_at: Optional[str] = None
         self.budget_paused_at: Optional[str] = None
+        self.budget_pause_reason: Optional[str] = None
         self.iteration: Optional[int] = None
         self.poll_interval_hours: Optional[int] = None
     
@@ -158,6 +162,7 @@ class TopicWatchWorkflow:
         self.last_search_error = input.last_search_error
         self.last_search_error_at = input.last_search_error_at
         self.budget_paused_at = input.budget_paused_at
+        self.budget_pause_reason = input.budget_pause_reason
         
         for iteration in range(input.iteration, input.continue_as_new_after):
             self.iteration = iteration
@@ -190,6 +195,7 @@ class TopicWatchWorkflow:
                 self.last_search_error = None
                 self.last_search_error_at = None
                 self.budget_paused_at = None
+                self.budget_pause_reason = None
                 
                 # issue #23: a result recorded before the change carries the
                 # posts themselves (and they were never stored): those
@@ -260,6 +266,7 @@ class TopicWatchWorkflow:
                         f"Daily budget exceeded during search; pausing until next poll: {e.cause}"
                     )
                     self.budget_paused_at = workflow.now().isoformat()
+                    self.budget_pause_reason = describe_search_error(e)
                 elif is_transient_search_error(e) and workflow.patched(
                     CONTINUE_ON_TRANSIENT_SEARCH_ERROR_PATCH_ID
                 ):
@@ -316,6 +323,7 @@ class TopicWatchWorkflow:
                 last_search_error=self.last_search_error,
                 last_search_error_at=self.last_search_error_at,
                 budget_paused_at=self.budget_paused_at,
+                budget_pause_reason=self.budget_pause_reason,
             )
         )
     
@@ -330,6 +338,7 @@ class TopicWatchWorkflow:
             "last_search_error": self.last_search_error,
             "last_search_error_at": self.last_search_error_at,
             "budget_paused_at": self.budget_paused_at,
+            "budget_pause_reason": self.budget_pause_reason,
             "stop_requested": self.stop_requested,
         }
 

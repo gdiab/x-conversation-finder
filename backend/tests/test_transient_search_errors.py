@@ -343,7 +343,7 @@ async def test_a_failure_after_transient_ones_still_fails_the_watch(make_topic_w
 @pytest.mark.asyncio
 async def test_a_budget_pause_leaves_the_failure_count_alone(make_topic_watch_input):
     connect = lambda: httpx.ConnectError("down", request=_request())
-    search, calls = scripted_search({0: connect, 1: lambda: BudgetExceeded("cap")})
+    search, calls = scripted_search({0: connect, 1: lambda: BudgetExceeded("Budget kill switch enabled in database")})
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with Worker(env.client, task_queue="budget", workflows=[TopicWatchWorkflow], activities=[search]):
             handle = await _start(env, "budget", "watch:test:budget", make_topic_watch_input, config=_config())
@@ -355,11 +355,14 @@ async def test_a_budget_pause_leaves_the_failure_count_alone(make_topic_watch_in
             assert paused["consecutive_search_failures"] == 1
             # Codex review round 3: a budget pause is shown, not counted
             assert paused["budget_paused_at"]
+            # round 4: with its reason (a cap resets, the kill switch does not)
+            assert paused["budget_pause_reason"] == "BudgetExceeded: Budget kill switch enabled in database"
 
             # the next search succeeds: both are cleared
             await env.sleep(timedelta(hours=1))
             ok = await _status(handle)
             assert ok["consecutive_search_failures"] == 0 and ok["budget_paused_at"] is None
+            assert ok["budget_pause_reason"] is None
             await handle.signal("stop")
             assert await handle.result() == "stopped"
 
@@ -395,6 +398,7 @@ async def test_the_failure_count_survives_continue_as_new(make_topic_watch_input
             assert carried["last_search_error"] == "ConnectError: down"
             assert carried["last_search_error_at"]
             assert carried["budget_paused_at"]
+            assert carried["budget_pause_reason"] == "BudgetExceeded: cap"
 
             await env.sleep(timedelta(hours=1))
             ok = await _status(latest)
@@ -569,7 +573,9 @@ def _status_answer(failures, error=None, budget_paused_at=None):
     return {
         "iteration": 4, "poll_interval_hours": 3, "consecutive_search_failures": failures,
         "last_search_error": error, "last_search_error_at": "2026-12-02T16:36:19+00:00" if error else None,
-        "budget_paused_at": budget_paused_at, "stop_requested": False,
+        "budget_paused_at": budget_paused_at,
+        "budget_pause_reason": "BudgetExceeded: Would exceed daily read cap" if budget_paused_at else None,
+        "stop_requested": False,
     }
 
 

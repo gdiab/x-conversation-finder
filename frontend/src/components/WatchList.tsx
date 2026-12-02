@@ -34,7 +34,9 @@ function WatchRow({ watch, threshold }: { watch: Watch; threshold: number }) {
         ) : watch.search_warning ? (
           <Tag accent="caution">Searches failing</Tag>
         ) : watch.budget_paused ? (
-          <Tag accent="caution">Budget used up</Tag>
+          <Tag accent="caution">Budget refused</Tag>
+        ) : watch.status_error ? (
+          <Tag accent="caution">Health unknown</Tag>
         ) : (
           <Tag accent="moss">Running</Tag>
         )}
@@ -65,9 +67,9 @@ function WatchRow({ watch, threshold }: { watch: Watch; threshold: number }) {
 
       {watch.state === 'running' && watch.budget_paused && (
         <Banner tone="warning">
-          The daily X budget was used up at {when(watch.status?.budget_paused_at ?? null)}, so this watch
-          did not search. It searches again at each poll, and finds posts again once the budget resets
-          (midnight UTC).
+          The X budget refused this watch's last search at {when(watch.status?.budget_paused_at ?? null)}:{' '}
+          {watch.status?.budget_pause_reason}. It tries again at each poll. A daily cap resets at midnight
+          UTC; the kill switch stays on until it is turned off.
         </Banner>
       )}
 
@@ -124,7 +126,10 @@ export function WatchList({ refreshKey = 0 }: { refreshKey?: number }) {
   }, [refreshKey]);
 
   const watches = list?.watches ?? [];
-  const flagged = watches.filter((w) => w.state === 'failed' || w.search_warning || w.budget_paused).length;
+  // a running watch whose health could not be read may not be searching
+  const flagged = watches.filter(
+    (w) => w.state === 'failed' || w.search_warning || w.budget_paused || (w.state === 'running' && w.status_error),
+  ).length;
 
   return (
     <Section intensity="instrument" className="op-panel wl" aria-labelledby="wl-title">
