@@ -114,6 +114,7 @@ class FakeReplyAgent(ReplyAgentPort):
         evidence: Evidence,
         idempotency_key: str,
         feedback: Optional[List[str]] = None,
+        written: bool = False,
     ) -> ReplyPlan:
         """
         Plan deterministically (issue #5).

@@ -131,10 +131,12 @@ class ScriptedAgent(FakeReplyAgent):
         self.requests = []
         self.previous = []  # (text, passed) of the draft each request rewrites
         self.plans = 0
+        self.written_seen = []  # the harness measures the written path: always True
 
-    async def plan(self, post, evidence, idempotency_key, feedback=None):
+    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
         self.plans += 1
-        return await super().plan(post, evidence, idempotency_key, feedback)
+        self.written_seen.append(written)
+        return await super().plan(post, evidence, idempotency_key, feedback, written)
 
     async def draft_written(self, request, idempotency_key=None):
         self.requests.append(request)
@@ -396,8 +398,9 @@ async def test_a_plan_invalid_twice_is_cached_so_later_runs_leave_the_post_out(t
     reviews, _ = load_stored_reviews(_make_db(tmp_path / "cards.db"), TOPICS)
 
     class BadPlanner(ScriptedAgent):
-        async def plan(self, post, evidence, idempotency_key, feedback=None):
+        async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
             self.plans += 1
+            self.written_seen.append(written)
             return dataclasses.replace(PLAN, target_point="not in the post")
 
     plans = {}
@@ -407,6 +410,7 @@ async def test_a_plan_invalid_twice_is_cached_so_later_runs_leave_the_post_out(t
 
     assert [r.outcome for r in first] == ["plan_invalid"]  # once, not per sample
     assert agent.plans == 2  # the request and its one re-request; the second run asks nothing
+    assert agent.written_seen == [True, True]  # planned with the written plan prompt
     assert list(plans["review:t:2001"]) == ["invalid"]
     assert [(r.plan_source, r.outcome) for r in again] == [("invalid", "plan_invalid")]
     assert agent.requests == []
