@@ -84,10 +84,10 @@ class WritingAgent(FakeReplyAgent):
         self.prompts = []  # the prompt the plain adapter would send for each request
         self.assembled_calls = 0
 
-    async def plan(self, post, evidence, idempotency_key, feedback=None):
+    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
         if self._plans:
             return self._plans.pop(0)
-        return await super().plan(post, evidence, idempotency_key, feedback)
+        return await super().plan(post, evidence, idempotency_key, feedback, written)
 
     async def draft(self, evidence, steer=None, idempotency_key=None, plan=None, max_chars=280):
         self.assembled_calls += 1

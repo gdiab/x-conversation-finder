@@ -531,6 +531,7 @@ async def plan_for(
             evidence=copy.deepcopy(evidence),
             idempotency_key=f"harness:{review.workflow_id}:plan:{attempt}",
             feedback=feedback,
+            written=True,
         )
         errors = validate_reply_plan(plan, review.post.text)
         if not errors:

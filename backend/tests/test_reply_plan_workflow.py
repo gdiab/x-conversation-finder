@@ -41,11 +41,11 @@ class RecordingAgent(FakeReplyAgent):
         self.plan_calls: List[dict] = []
         self.draft_plans: List[Optional[ReplyPlan]] = []
 
-    async def plan(self, post, evidence, idempotency_key, feedback=None):
+    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
         self.plan_calls.append({"key": idempotency_key, "feedback": feedback})
         if self._plans:
             return self._plans.pop(0)
-        return await super().plan(post, evidence, idempotency_key, feedback)
+        return await super().plan(post, evidence, idempotency_key, feedback, written)
 
     async def draft(self, evidence, steer=None, idempotency_key=None, plan=None, max_chars=280):
         self.draft_plans.append(plan)

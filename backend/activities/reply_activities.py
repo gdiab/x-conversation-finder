@@ -242,21 +242,24 @@ class ReplyActivities:
             f"(retry={'yes' if input.feedback else 'no'}, key: {input.idempotency_key})"
         )
         
+        # issue #12: fix this Review's draft mode here, so it is in history.
+        # A written draft can answer a question or share experience without a
+        # product claim, so needs_written_drafts applies to assembled only.
+        # Resolved before the plan call: a written plan's prompt also says
+        # where product claims may come from.
+        draft_mode, draft_mode_note = resolve_draft_mode(
+            self._draft_mode or get_settings().draft_mode, input.product_name
+        )
+        
         with meter_inference() as meter:
             plan = await self._reply_agent.plan(
                 post=post,
                 evidence=evidence,
                 idempotency_key=input.idempotency_key,
                 feedback=input.feedback,
+                written=draft_mode == DRAFT_MODE_WRITTEN,
             )
         activity.logger.info(f"Plan budget: {meter.summary()}")
-        
-        # issue #12: fix this Review's draft mode here, so it is in history.
-        # A written draft can answer a question or share experience without a
-        # product claim, so needs_written_drafts applies to assembled only.
-        draft_mode, draft_mode_note = resolve_draft_mode(
-            self._draft_mode or get_settings().draft_mode, input.product_name
-        )
         
         errors = validate_reply_plan(plan, post.text)
         skip_rule = skip_reason = None

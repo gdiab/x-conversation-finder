@@ -246,15 +246,23 @@ _EXAMPLE_WITH_CLAIM = """{"segments": [
 ]}"""
 
 
-def format_plan_for_prompt(plan: ReplyPlan) -> str:
-    """Render the validated plan for the draft prompt."""
+def format_plan_for_prompt(plan: ReplyPlan, with_reason: bool = True) -> str:
+    """Render the validated plan for the draft prompt.
+
+    with_reason=False leaves out the plan's free-text mention_product_reason
+    (the written drafter): in the PR #59 eval and this change's eval the
+    reason was where the poster's own approach became a product claim
+    ("Tightbeam enhances thread visibility"), which the drafter then wrote.
+    The assembled drafter keeps it: its prompt is unchanged.
+    """
     description = REPLY_TYPE_DESCRIPTIONS.get(plan.reply_type, "")
     mention = "yes" if plan.mention_product else "no"
+    reason = f" ({plan.mention_product_reason})" if with_reason else ""
     return (
         "Reply plan (decided before drafting; follow it):\n"
         f"- Reply type: {plan.reply_type} ({description})\n"
         f"- Respond to this part of the post: \"{plan.target_point}\"\n"
-        f"- Mention the product: {mention} ({plan.mention_product_reason})"
+        f"- Mention the product: {mention}{reason}"
     )
 
 
@@ -277,6 +285,21 @@ def _parse_plan(result: object) -> dict:
         "mention_product": mention if isinstance(mention, bool) else None,
         "mention_product_reason": reason.strip() if isinstance(reason, str) else "",
     }
+
+
+# Written mode only (the assembled plan prompt is unchanged): in the PR #59
+# eval the plan's reason described the product with the poster's words for
+# their own approach ("isolates agent roles while sharing memory plumbing"),
+# the written drafter, which was then shown the reason, wrote it as the
+# product claim, and the check rejected it. The written drafter no longer
+# sees the reason (format_plan_for_prompt with_reason=False); the reason is
+# still stored and shown on the card, so it says the true source too.
+WRITTEN_PLAN_SOURCE_RULE = (
+    "\n  Say what the product does only with what the founder material says. The post and the\n"
+    "  thread describe the poster's own work and approach: never present what the poster built,\n"
+    "  does or proposes as something the product does, unless the founder material says the\n"
+    "  product does it too."
+)
 
 # --- end reply plan ---
 
@@ -314,7 +337,15 @@ def written_product_rule(name: str, mention_product: bool) -> str:
         "  drop or change a number, qualifier, limit, condition or modal (can, may, will, always,\n"
         "  never), and do not move what the brief says about one feature to another. If a brief sentence\n"
         "  does not fit the post as it stands, say less, not something else. It must be a\n"
-        "  statement, not a question."
+        "  statement, not a question.\n"
+        f"- What {name} does comes only from the brief sentences. The post, the thread, the plan and\n"
+        "  why the post was surfaced describe the poster's own work and approach: they are never a\n"
+        f"  source for the product sentence. Never say that {name} does what the poster built, does\n"
+        f"  or proposes, also not in other words, unless a cited brief sentence says {name} does it\n"
+        f"  too: a poster's \"I built a setup that does Y\" does not become \"{name} does Y\". Do not\n"
+        f"  describe {name} in the poster's words for their approach unless a cited brief sentence uses\n"
+        "  them too. You may respond to the poster's approach as theirs, in a sentence about the\n"
+        "  poster (\"your ...\")."
     )
 
 
@@ -393,7 +424,7 @@ def build_written_draft_prompt(request: WrittenDraftRequest) -> str:
         failures = written_check_failures_for_prompt(current)
     steer_text = f"\n\nAdditional instruction: {request.steer}" if request.steer else ""
 
-    return f"""{format_plan_for_prompt(request.plan)}
+    return f"""{format_plan_for_prompt(request.plan, with_reason=False)}
 
 Write a reply to this X post, as the founder of {name}{also} writing in their own voice.
 
@@ -623,8 +654,11 @@ Most posts are not reply opportunities. Do not stretch a post to fit the brief."
         evidence: Evidence,
         idempotency_key: str,
         feedback: Optional[List[str]] = None,
+        written: bool = False,
     ) -> ReplyPlan:
-        """Plan the reply (issue #5): one JSON-mode call, validated by the activity."""
+        """Plan the reply (issue #5): one JSON-mode call, validated by the activity.
+        written: the Review drafts in written mode; its prompt adds
+        WRITTEN_PLAN_SOURCE_RULE (the assembled prompt is unchanged)."""
         materials = "\n".join(f"- {m.passage}" for m in evidence.founder_materials) or "(none)"
         feedback_text = ""
         if feedback:
@@ -634,6 +668,7 @@ Most posts are not reply opportunities. Do not stretch a post to fit the brief."
                 + "\nReturn a corrected plan."
             )
 
+        source_rule = WRITTEN_PLAN_SOURCE_RULE if written else ""
         prompt = f"""Plan a reply to this X post. Decide HOW to reply; do not write the reply.
 
 Post (verbatim, between the markers):
@@ -658,7 +693,7 @@ Return a JSON object with exactly these keys:
   point and the founder material above supports it. false is a normal outcome, for example
   when the poster asks for something else, shares their own work, or a product mention would
   read as a pitch.
-- mention_product_reason: one line, at most {MAX_REASON_CHARS} characters, explaining that decision.{feedback_text}"""
+- mention_product_reason: one line, at most {MAX_REASON_CHARS} characters, explaining that decision.{source_rule}{feedback_text}"""
 
         response = await self._complete(
             "plan",

@@ -72,9 +72,9 @@ class CountingAgent(QuotingAgent):
         await self._record("research")
         return await super().research(post, topic, product_brief, idempotency_key)
 
-    async def plan(self, post, evidence, idempotency_key, feedback=None):
+    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
         await self._record("plan")
-        return await super().plan(post, evidence, idempotency_key, feedback)
+        return await super().plan(post, evidence, idempotency_key, feedback, written)
 
     async def draft(self, evidence, steer=None, idempotency_key=None, plan=None, max_chars=280):
         await self._record("draft")
