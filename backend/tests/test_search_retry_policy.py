@@ -29,11 +29,10 @@ from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError, Wor
 from temporalio.converter import DataConverter
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
-from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
+from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
 
 from backend.activities.x_activities import (
-    SearchRecentInput,
     XActivities,
     retry_search_attempt,
 )
@@ -164,7 +163,8 @@ def _ledger_reads() -> float:
 
 class ScriptedX:
     """X answers each request with the next outcome of `script` (an
-    exception to raise, a status, or "hang"); then an empty search result.
+    exception to raise, a status, a response body, or "hang"); then an empty
+    search result.
     Records each attempt and when it started."""
 
     def __init__(self, script):
@@ -181,6 +181,8 @@ class ScriptedX:
             raise outcome
         if isinstance(outcome, int):
             return httpx.Response(outcome, json={"title": "synthetic"}, request=request)
+        if isinstance(outcome, dict):
+            return httpx.Response(200, json=outcome, request=request)
         return httpx.Response(200, json=EMPTY_SEARCH, request=request)
 
     @property
@@ -326,30 +328,44 @@ async def test_attempts_that_timed_out_count_toward_the_limit(make_topic_watch_i
     assert _ledger_reads() == 3 * 10
 
 
+ONE_POST = {
+    "data": [{
+        "id": "9101",
+        "text": "Synthetic post about reliability.",
+        "author_id": "a1",
+        "created_at": "2026-11-24T00:00:00.000Z",
+        "conversation_id": "9101",
+        "reply_settings": "everyone",
+        "public_metrics": {"like_count": 0, "reply_count": 0, "retweet_count": 0, "quote_count": 0},
+    }],
+    "includes": {"users": [{
+        "id": "a1", "username": "synthetic_a1", "name": "Synthetic User",
+        "verified": False, "public_metrics": {"followers_count": 10},
+    }]},
+    "meta": {"newest_id": "9101", "result_count": 1},
+}
+
+
 @pytest.mark.asyncio
-async def test_a_failure_after_x_answered_is_retried_within_the_limit(monkeypatch):
-    """X answered (and billed) but storing the posts failed: retried while
-    fewer than 3 attempts may have cost reads, then not."""
-    import backend.activities.x_activities as x_activities
+async def test_a_failure_after_x_answered_stops_at_the_limit(make_topic_watch_input, monkeypatch):
+    """X answers with a post (billed: 1 read, settled) and storing it fails.
+    Each attempt pays again, so the search stops after 3; the error keeps its
+    type, so the watch fails on it as before (it is not classified)."""
+    import backend.review_docs as review_docs
 
-    def handler(request):
-        return httpx.Response(200, json=EMPTY_SEARCH, request=request)
-
-    client = HttpXClient("synthetic-token")
-    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    activities = XActivities(client)
-
-    async def failing_finish(*args, **kwargs):
+    def failing_store(posts):
         raise RuntimeError("database is locked")
 
-    monkeypatch.setattr(activities, "_finish_search", failing_finish)
-    monkeypatch.setattr(x_activities, "count_possibly_billed_x_attempts", lambda *a: 2)
-    with pytest.raises(RuntimeError):
-        await ActivityEnvironment().run(activities.search_recent, SearchRecentInput(query="q", idempotency_key="k"))
-    monkeypatch.setattr(x_activities, "count_possibly_billed_x_attempts", lambda *a: 3)
-    with pytest.raises(ApplicationError) as excinfo:
-        await ActivityEnvironment().run(activities.search_recent, SearchRecentInput(query="q", idempotency_key="k2"))
-    assert excinfo.value.non_retryable and excinfo.value.type == "RuntimeError"
+    monkeypatch.setattr(review_docs, "store_posts", failing_store)
+    x = ScriptedX([ONE_POST] * 6)
+    failure, history = await _run_watch(make_topic_watch_input, x, "watch:test:store-fails")
+    assert len(x.attempts) == SEARCH_MAX_BILLED_ATTEMPTS == 3
+    assert x.gaps == [5, 10]
+    assert isinstance(failure, WorkflowFailureError)
+    cause = failure.cause.cause
+    assert cause.type == "RuntimeError" and cause.non_retryable
+    assert cause.message.endswith("(not retried: 3 attempts of this search may have cost X reads)")
+    assert _ledger_reads() == 3  # each attempt settled to the 1 post X returned
 
 
 # ---------- replay ----------
@@ -374,6 +390,15 @@ def test_the_main_fixture_was_scheduled_with_the_old_policy():
     scheduled = [e["activityTaskScheduledEventAttributes"] for e in events if e["eventType"] == "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED"]
     assert len(scheduled) == 2
     assert all(s["retryPolicy"] == {"initialInterval": "1s", "backoffCoefficient": 2.0, "maximumInterval": "100s", "maximumAttempts": 3} for s in scheduled)
+    outcomes = [e for e in events if e["eventType"] in ("EVENT_TYPE_ACTIVITY_TASK_FAILED", "EVENT_TYPE_ACTIVITY_TASK_COMPLETED")]
+    assert [e["eventType"] for e in outcomes] == ["EVENT_TYPE_ACTIVITY_TASK_FAILED", "EVENT_TYPE_ACTIVITY_TASK_COMPLETED"]
+    failed = outcomes[0]["activityTaskFailedEventAttributes"]
+    assert failed["retryState"] == "RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED"
+    assert failed["failure"]["applicationFailureInfo"]["type"] == "ConnectError"
+    assert "[Errno 8]" in failed["failure"]["message"]
+    started = [e["activityTaskStartedEventAttributes"] for e in events if e["eventType"] == "EVENT_TYPE_ACTIVITY_TASK_STARTED"]
+    assert [s["attempt"] for s in started] == [3, 1]  # the failed search's last attempt, then the next poll's
+    assert "EVENT_TYPE_WORKFLOW_EXECUTION_FAILED" not in {e["eventType"] for e in events}
     assert events[-1]["eventType"] == "EVENT_TYPE_TIMER_STARTED"
 
 

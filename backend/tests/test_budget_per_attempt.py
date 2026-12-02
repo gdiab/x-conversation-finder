@@ -666,7 +666,9 @@ async def test_search_rejected_request_releases_reads(error):
         assert excinfo.value.type == X_HTTP_STATUS_ERROR_TYPE
         assert excinfo.value.__cause__ is error
     else:
-        assert excinfo.value is error
+        # a rate limit waits for the next poll: same type, not retried
+        assert excinfo.value.type == "RateLimitError" and excinfo.value.__cause__ is error
+    assert excinfo.value.non_retryable
 
     budget = get_today_budget()
     assert budget["x_reads"] == 0
