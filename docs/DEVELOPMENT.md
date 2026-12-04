@@ -5,7 +5,7 @@
 ### Prerequisites
 
 - Python 3.11+
-- Node.js 20+
+- Node.js 22.22.2+ (required by `jsdom` 30 for frontend tests)
 - Temporal CLI (for local dev server)
 
 ### 1. Install Temporal CLI
@@ -69,8 +69,9 @@ temporal server start-dev
 
 ### Terminal 2: Backend Worker
 
+Run from the repository root so `backend.*` imports, `.env`, and the SQLite path resolve:
+
 ```bash
-cd backend
 python -m backend.worker
 ```
 
@@ -78,8 +79,9 @@ To upgrade the worker, stop the running worker before starting the new one. Do n
 
 ### Terminal 3: Backend API
 
+Run from the repository root:
+
 ```bash
-cd backend
 python -m backend.api
 ```
 
@@ -531,18 +533,16 @@ temporal server start-dev
 
 ### Worker Not Processing
 
-Check that the worker is running and connected to the right task queue:
+Check that the worker is running from the repository root and connected to the right task queue:
 
 ```bash
-cd backend
 python -m backend.worker
 ```
 
 ### Frontend Can't Connect
 
-Ensure the backend API is running on port 8000:
+Ensure the backend API is running from the repository root on port 8000:
 
 ```bash
-cd backend
 python -m backend.api
 ```
