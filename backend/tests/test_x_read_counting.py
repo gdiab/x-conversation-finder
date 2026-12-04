@@ -142,20 +142,24 @@ async def test_http_search_counts_posts_dropped_for_a_missing_author(monkeypatch
 
 @pytest.mark.asyncio
 async def test_search_post_without_author_id_fails_and_keeps_the_reservation(monkeypatch):
-    """A post without author_id fails the search (unchanged), so the poll is
-    retried rather than its cursor moving past the post; X may have billed
-    the response, so the reservation stays counted."""
+    """A post without author_id fails the search activity; X may have billed
+    the response, so the reservation stays counted. The error keeps its type
+    and is not retried within the poll (the same response would come back).
+    The watch's handling of an unclassified error is in
+    test_search_retry_policy.py (test_an_unclassified_error_fails_at_once)."""
     tweet = _tweet("9004", "a1")
     del tweet["author_id"]
     body = {"data": [tweet, _tweet("9005", "a1")], "includes": {"users": [_user("a1")]}}
     _serve(monkeypatch, lambda request: httpx.Response(200, json=body, request=request))
     activities = XActivities(HttpXClient("synthetic-token"))
 
-    with pytest.raises(KeyError):
+    with pytest.raises(ApplicationError) as excinfo:
         await _env().run(
             activities.search_recent,
             SearchRecentInput(query="reliability", max_results=10, idempotency_key="k"),
         )
+    assert excinfo.value.type == "KeyError" and excinfo.value.non_retryable
+    assert isinstance(excinfo.value.__cause__, KeyError)
     assert _reads() == 10
 
 

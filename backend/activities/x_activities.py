@@ -14,6 +14,7 @@ from backend.models.summaries import AuthorThreadSummary, PostLookup
 from backend.ports import SearchResult, XClientPort
 from backend import review_docs
 from backend.budget import (
+    count_possibly_billed_x_attempts,
     reserve_x_budget,
     reconcile_x_reads,
     release_x_reservation,
@@ -22,7 +23,13 @@ from backend.budget import (
 )
 from backend.config import get_settings
 from backend.activities.store_activities import post_removal_recorded
-from backend.search_errors import X_HTTP_STATUS_ERROR_TYPE
+from backend.search_errors import (
+    SEARCH_MAX_BILLED_ATTEMPTS,
+    SEARCH_RETRIES_STOPPED_TYPE,
+    TRANSIENT_TRANSPORT_ERROR_TYPES,
+    X_HTTP_STATUS_ERROR_TYPE,
+    is_transient_x_status,
+)
 from backend.skipped_accounts import (
     X_QUERY_MAX_CHARS,
     drop_skipped_authors,
@@ -63,6 +70,39 @@ def x_billed_nothing(exc: BaseException) -> bool:
         status = exc.response.status_code
         return 400 <= status < 500 and status != 408
     return False
+
+
+def retry_search_attempt(exc: BaseException) -> bool:
+    """True when a failed X search request is worth another attempt within
+    the same poll: a transient class of backend/search_errors.py (a network
+    or connection error, X 5xx or 408). A rate limit (429) is transient for
+    the watch but not retried here: X's rate windows are 15 minutes, longer
+    than the search's retries, and the next poll is hours away. Everything
+    else (X 400, 401, 403, 404, a misconfigured request, anything not
+    classified) cannot be fixed by retrying, so the attempt fails at once."""
+    if isinstance(exc, httpx.TransportError):
+        return type(exc).__name__ in TRANSIENT_TRANSPORT_ERROR_TYPES
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status != 429 and is_transient_x_status(status)
+    return False
+
+
+def _not_retried(error: BaseException, cause: BaseException, note: str = "") -> BaseException:
+    """`error` as a non-retryable ApplicationError with the type the SDK
+    would have reported for it (its class name, or its own type), so the
+    watch classifies it exactly as it would the retryable error. `cause`
+    (the exception caught) becomes its cause."""
+    if isinstance(error, ApplicationError) and error.non_retryable and not note:
+        return error
+    if isinstance(error, ApplicationError):
+        stopped = ApplicationError(
+            error.message + note, *error.details, type=error.type, non_retryable=True
+        )
+    else:
+        stopped = ApplicationError(str(error) + note, type=type(error).__name__, non_retryable=True)
+    stopped.__cause__ = cause
+    return stopped
 
 
 @dataclass
@@ -184,6 +224,10 @@ class XActivities:
         count, which includes posts the adapter dropped (issue #17).
         Budget enforcement: checks daily cap before calling.
         Poll interval validation: HTTP adapter rejects sub-1h and negative intervals (item 3).
+        Retries: the watch's retry policy waits minutes between attempts, to
+        ride out a network that is coming back. Only transient X request
+        errors are retried (retry_search_attempt), and at most
+        SEARCH_MAX_BILLED_ATTEMPTS attempts that may have cost X reads.
         """
         activity.logger.info(
             f"Searching X for '{input.query}' since_id={input.since_id} "
@@ -229,6 +273,31 @@ class XActivities:
         # Issue #8: reserve what the request can be billed for, which the HTTP
         # adapter clamps to X's 10-100 range, not the raw max_results.
         reserved_reads = self._x_client.billable_max_results(input.max_results)
+        if info.attempt > 1:
+            # Earlier attempts that timed out or whose worker stopped could
+            # not apply the limit themselves (see _billed_attempts_used_up)
+            # Same rule as _billed_attempts_used_up: if the ledger cannot be
+            # read, stop rather than risk paying again
+            try:
+                billed = await asyncio.to_thread(
+                    count_possibly_billed_x_attempts,
+                    info.workflow_id, info.workflow_run_id, info.activity_id,
+                )
+            except Exception as count_error:
+                activity.logger.error(f"Could not count this search's billed attempts: {count_error!r}")
+                raise ApplicationError(
+                    "Not searching again in this poll: could not count earlier attempts "
+                    f"that may have cost X reads ({count_error!r})",
+                    type=SEARCH_RETRIES_STOPPED_TYPE,
+                    non_retryable=True,
+                ) from count_error
+            if billed >= SEARCH_MAX_BILLED_ATTEMPTS:
+                raise ApplicationError(
+                    f"Not searching again in this poll: {billed} earlier attempts "
+                    f"may have cost X reads (the limit is {SEARCH_MAX_BILLED_ATTEMPTS})",
+                    type=SEARCH_RETRIES_STOPPED_TYPE,
+                    non_retryable=True,
+                )
         try:
             reserved_cost, reservation_date = await asyncio.to_thread(
                 reserve_x_budget,
@@ -250,30 +319,83 @@ class XActivities:
                 max_results=input.max_results,
             )
         except Exception as e:
-            if x_billed_nothing(e):
-                await asyncio.to_thread(
-                    release_x_reservation,
-                    reserved_reads=reserved_reads,
-                    reservation_date=reservation_date,
-                    workflow_id=info.workflow_id,
-                    workflow_run_id=info.workflow_run_id,
-                    activity_id=info.activity_id,
-                    cost_per_read=settings.x_post_read_cost,
-                    attempt=info.attempt,
-                )
+            released = x_billed_nothing(e)
+            if released:
+                # A failed release must not replace the X error: the error's
+                # class decides whether the search is retried and whether the
+                # watch fails. The reservation then stays held, so this
+                # attempt counts as one that may have cost reads.
+                try:
+                    await asyncio.to_thread(
+                        release_x_reservation,
+                        reserved_reads=reserved_reads,
+                        reservation_date=reservation_date,
+                        workflow_id=info.workflow_id,
+                        workflow_run_id=info.workflow_run_id,
+                        activity_id=info.activity_id,
+                        cost_per_read=settings.x_post_read_cost,
+                        attempt=info.attempt,
+                    )
+                except Exception as release_error:
+                    activity.logger.error(f"Could not release the X reservation: {release_error!r}")
+                    released = False
+            error: BaseException = e
             if isinstance(e, httpx.HTTPStatusError):
                 # The SDK would report this only by class name; the watch
                 # needs the status to tell an X outage (5xx, keep polling)
-                # from a refused request (401, fail the watch). Retries are
-                # unchanged (retryable, as before).
-                raise ApplicationError(
+                # from a refused request (401, fail the watch)
+                error = ApplicationError(
                     str(e),
                     e.response.status_code,
                     type=X_HTTP_STATUS_ERROR_TYPE,
                     non_retryable=False,
-                ) from e
+                )
+            if not retry_search_attempt(e):
+                raise _not_retried(error, e)
+            # A request that never reached X holds no reads, so it never
+            # uses up the limit
+            if not released and await self._billed_attempts_used_up(info):
+                raise _not_retried(error, e, self._billed_note())
+            if error is e:
+                raise
+            raise error from e
+
+        try:
+            return await self._finish_search(input, info, settings, result, skipped, reserved_reads, reservation_date)
+        except Exception as e:
+            # X answered and billed this attempt (it may have failed while
+            # storing the posts): another attempt searches and pays again
+            if await self._billed_attempts_used_up(info):
+                raise _not_retried(e, e, self._billed_note())
             raise
 
+    @staticmethod
+    def _billed_note() -> str:
+        return (
+            f" (not retried: {SEARCH_MAX_BILLED_ATTEMPTS} attempts of this search "
+            f"may have cost X reads)"
+        )
+
+    @staticmethod
+    async def _billed_attempts_used_up(info) -> bool:
+        """True when this search's attempts that may have cost X reads,
+        this one included, reached SEARCH_MAX_BILLED_ATTEMPTS. If the ledger
+        cannot be read, True: stop rather than risk paying again."""
+        try:
+            billed = await asyncio.to_thread(
+                count_possibly_billed_x_attempts,
+                info.workflow_id, info.workflow_run_id, info.activity_id,
+            )
+        except Exception as count_error:
+            activity.logger.error(f"Could not count this search's billed attempts: {count_error!r}")
+            return True
+        return billed >= SEARCH_MAX_BILLED_ATTEMPTS
+
+    async def _finish_search(
+        self, input, info, settings, result, skipped, reserved_reads, reservation_date
+    ) -> "SearchRecentOutput":
+        """The part of search_recent after X answered: settle the
+        reservation to what X returned and store the posts."""
         # Issue #48: X billed these posts too (they stay in billable_reads);
         # newest_id still advances past them, so the next search does not
         # return them again
