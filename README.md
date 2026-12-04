@@ -129,6 +129,7 @@ Offline evaluation harnesses (`scripts/redraft_harness.py` and `scripts/research
 
 - [Temporal Architecture Overview](docs/temporal-architecture-overview.md) - Workflow diagram and durable-execution patterns
 - [Development Guide](docs/DEVELOPMENT.md) - Detailed setup, draft modes, budget accounting, and feature specs
+- [Contributing](CONTRIBUTING.md) - PR workflow and codebase invariants
 - [ADRs](docs/adr/README.md) - Architecture decisions (0001–0006 and amendments)
 - [Proposal](docs/proposal.md) - Original vision
 
