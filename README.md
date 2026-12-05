@@ -60,24 +60,35 @@ npm run dev
 
 Then open `http://localhost:3000` to use the review UI.
 
-### Headless CLI & Agent Usage
+### Headless CLI, MCP Server & Agent Usage
 
-You can run the backend without the frontend (`temporal server start-dev` + `python -m backend.worker` + `python -m backend.api`) and drive everything from the CLI or an agent:
+You can start the entire headless backend (Temporal dev server if not already running, worker, and API) with a single command and drive everything from the CLI or an MCP-compatible agent:
 
 ```bash
-# Install the `xcf` console script into your virtualenv (optional; `python -m backend.cli` also works directly)
+# Install the `xcf` and `xcf-mcp` console scripts into your virtualenv (optional; `python -m backend.cli` and `python -m backend.mcp_server` also work directly)
 pip install -e . --no-deps
+
+# Start Temporal (if needed), worker, and API together in one terminal
+xcf up
+# or: ./scripts/run-headless.sh
 
 # Check readiness & budget
 xcf health --json
 xcf budget --json
 
-# Manage watches
+# Manage long-lived watches OR run ad-hoc one-shot search / single-post review
 xcf watch list --json
 xcf watch start --account founder --topic "distributed systems" --query "distributed systems reliability" \
   --product-name "Acme Relay" --product-url "https://example.com/relay" \
   --product-brief "Acme Relay delivers webhooks reliably." --json
 xcf watch stop "watch:founder:distributed systems" --json
+
+xcf search once --account founder --topic "distributed systems" --query "distributed systems reliability" \
+  --product-name "Acme Relay" --product-url "https://example.com/relay" \
+  --product-brief "Acme Relay delivers webhooks reliably." --json
+xcf reviews start "https://x.com/<author>/status/<post_id>" --account founder --topic "distributed systems" \
+  --product-name "Acme Relay" --product-url "https://example.com/relay" \
+  --product-brief "Acme Relay delivers webhooks reliably." --json
 
 # Triage pending reviews, steer drafts, and open a pre-filled X Web Intent reply composer
 xcf reviews list --status pending --sort priority --limit 10 --json
@@ -86,7 +97,12 @@ xcf reviews open "review:founder:<post_id>" --copy
 
 # After posting manually on X, approve and confirm to start the 3-day follow-up check
 xcf reviews approve "review:founder:<post_id>" "https://x.com/founder/status/<reply_id>" --confirm
+
+# Run the zero-dependency stdio MCP server (for Claude Desktop, Cursor, T3 Code, etc.)
+xcf-mcp
 ```
+
+By default, `xcf-mcp` omits `xcf_approve_review` and `xcf_confirm_posted` to preserve [ADR-0004](docs/adr/0004-founder-posts-by-hand.md); pass `--allow-approve` (or set `XCF_MCP_ALLOW_APPROVE=true`) to opt in.
 
 An agent skill for Claude Code, Codex, Antigravity, and other CLI agents lives at [skills/x-conversation-finder/SKILL.md](skills/x-conversation-finder/SKILL.md).
 

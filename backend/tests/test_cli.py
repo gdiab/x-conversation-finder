@@ -343,3 +343,93 @@ def test_cli_brief_suggest_and_cost(test_client, monkeypatch):
     )
     assert code == EXIT_OK, err
     assert "suggestions" in json.loads(out)
+
+
+def test_cli_up_subcommand_is_registered():
+    from backend.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(["up", "--no-temporal", "--ready-timeout", "12"])
+    assert args.command == "up"
+    assert args.no_temporal is True
+    assert args.ready_timeout == 12.0
+
+
+def test_cli_reviews_start_and_search_once(test_client, monkeypatch):
+    from temporalio.service import RPCError, RPCStatusCode
+
+    from backend.adapters import FakeXClient
+
+    started = []
+
+    class _MissingHandle:
+        async def describe(self):
+            raise RPCError("not found", RPCStatusCode.NOT_FOUND, b"")
+
+    class _Temporal:
+        def get_workflow_handle(self, wid):
+            return _MissingHandle()
+
+        async def start_workflow(self, fn, arg, id, task_queue, **kwargs):
+            started.append((id, arg.post, arg.post_id))
+
+    fake_x = FakeXClient()
+    monkeypatch.setattr(api, "temporal_client", _Temporal())
+    monkeypatch.setattr(api, "on_demand_x_client", lambda: fake_x)
+
+    # Single-post on-demand review start by URL
+    code, out, err = _invoke(
+        test_client,
+        [
+            "reviews",
+            "start",
+            "https://x.com/alice_dev/status/1001",
+            "--account",
+            "@founder",
+            "--topic",
+            "distributed systems",
+            "--product-name",
+            "Acme Relay",
+            "--product-url",
+            "https://example.com/relay",
+            "--product-brief",
+            "Acme Relay delivers webhooks reliably.",
+            "--json",
+        ],
+    )
+    assert code == EXIT_OK, err
+    start_data = json.loads(out)
+    assert start_data["workflow_id"] == "review:founder:1001"
+    assert start_data["post_id"] == "1001"
+    assert start_data["already_exists"] is False
+    assert started == [("review:founder:1001", None, "1001")]
+
+    # One-shot search without leaving a persistent watch
+    started.clear()
+    code, out, err = _invoke(
+        test_client,
+        [
+            "search",
+            "once",
+            "--account",
+            "founder",
+            "--topic",
+            "distributed systems",
+            "--query",
+            "distributed systems",
+            "--product-name",
+            "Acme Relay",
+            "--product-url",
+            "https://example.com/relay",
+            "--product-brief",
+            "Acme Relay delivers webhooks reliably.",
+            "--max-results",
+            "5",
+            "--json",
+        ],
+    )
+    assert code == EXIT_OK, err
+    search_data = json.loads(out)
+    assert search_data["found_count"] >= 1
+    assert len(search_data["started_workflow_ids"]) == search_data["found_count"]
+    assert all(post is None for _, post, _ in started)

@@ -411,6 +411,118 @@ class McpServer:
             self._tool_stop_watch,
         )
         self._add_tool(
+            "xcf_start_review",
+            "Start an on-demand review workflow for a single X post URL or numeric post ID (metered and text-free).",
+            {
+                "type": "object",
+                "properties": {
+                    "post_url_or_id": {
+                        "type": "string",
+                        "description": "X status URL (https://x.com/.../status/<id>) or numeric post ID.",
+                    },
+                    "account": {
+                        "type": "string",
+                        "description": "Watched X account handle (with or without leading @).",
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": "Topic label (max 100 chars).",
+                    },
+                    "product_brief": {
+                        "type": "string",
+                        "description": "Product brief describing grounded product facts.",
+                    },
+                    "product_name": {
+                        "type": "string",
+                        "description": "Primary product name (required).",
+                    },
+                    "product_url": {
+                        "type": "string",
+                        "description": "Product https:// URL.",
+                    },
+                    "product_aliases": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional alternative product names.",
+                    },
+                    "key_features": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional short key feature terms.",
+                    },
+                },
+                "required": [
+                    "post_url_or_id",
+                    "account",
+                    "topic",
+                    "product_brief",
+                    "product_name",
+                    "product_url",
+                ],
+                "additionalProperties": False,
+            },
+            self._tool_start_review,
+        )
+        self._add_tool(
+            "xcf_search_once",
+            "Run a one-shot X search and fan out deduplicated review workflows without starting a persistent watch.",
+            {
+                "type": "object",
+                "properties": {
+                    "account": {
+                        "type": "string",
+                        "description": "Watched X account handle (with or without leading @).",
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": "Topic label (max 100 chars).",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "X search query (max 512 chars).",
+                    },
+                    "product_brief": {
+                        "type": "string",
+                        "description": "Product brief describing grounded product facts.",
+                    },
+                    "product_name": {
+                        "type": "string",
+                        "description": "Primary product name (required).",
+                    },
+                    "product_url": {
+                        "type": "string",
+                        "description": "Product https:// URL.",
+                    },
+                    "product_aliases": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional alternative product names.",
+                    },
+                    "key_features": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional short key feature terms.",
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Optional maximum number of posts to fetch (1-100).",
+                    },
+                },
+                "required": [
+                    "account",
+                    "topic",
+                    "query",
+                    "product_brief",
+                    "product_name",
+                    "product_url",
+                ],
+                "additionalProperties": False,
+            },
+            self._tool_search_once,
+        )
+        self._add_tool(
             "xcf_list_reviews",
             "List review cards (compact summaries sorted by priority by default) with optional filtering and pagination.",
             {
@@ -743,6 +855,35 @@ class McpServer:
         return self._request_json(
             "POST", f"/api/watches/{_encode_id(workflow_id)}/stop"
         ).to_mcp_result()
+
+    def _tool_start_review(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        body = {
+            "post_url_or_id": _require_str(args, "post_url_or_id"),
+            "account": _require_str(args, "account"),
+            "topic": _require_str(args, "topic"),
+            "product_brief": _require_str(args, "product_brief"),
+            "product_name": _require_str(args, "product_name"),
+            "product_aliases": _optional_str_list(args, "product_aliases"),
+            "key_features": _optional_str_list(args, "key_features"),
+            "product_url": _require_str(args, "product_url"),
+        }
+        return self._request_json("POST", "/api/reviews/start", json_body=body).to_mcp_result()
+
+    def _tool_search_once(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "account": _require_str(args, "account"),
+            "topic": _require_str(args, "topic"),
+            "query": _require_str(args, "query"),
+            "product_brief": _require_str(args, "product_brief"),
+            "product_name": _require_str(args, "product_name"),
+            "product_aliases": _optional_str_list(args, "product_aliases"),
+            "key_features": _optional_str_list(args, "key_features"),
+            "product_url": _require_str(args, "product_url"),
+        }
+        max_results = _optional_int(args, "max_results")
+        if max_results is not None:
+            body["max_results"] = max_results
+        return self._request_json("POST", "/api/search/once", json_body=body).to_mcp_result()
 
     def _tool_list_reviews(self, args: Dict[str, Any]) -> Dict[str, Any]:
         params: Dict[str, Any] = {}

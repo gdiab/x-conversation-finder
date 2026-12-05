@@ -24,6 +24,8 @@ from urllib.parse import quote
 
 import httpx
 
+from backend.headless import add_up_subparser
+
 DEFAULT_API_URL = "http://127.0.0.1:8000"
 DEFAULT_TIMEOUT_SEC = 60.0
 
@@ -344,6 +346,50 @@ def _cmd_reviews_show(args: argparse.Namespace, client: httpx.Client, **_kw) -> 
     return data, _format_review_detail(data), EXIT_OK
 
 
+def _cmd_reviews_start(args: argparse.Namespace, client: httpx.Client, **_kw) -> tuple[Any, str, int]:
+    brief = _read_text_arg(args.product_brief, args.brief_file, "product brief")
+    body = {
+        "post_url_or_id": args.post_url_or_id,
+        "account": args.account,
+        "topic": args.topic,
+        "product_brief": brief,
+        "product_name": args.product_name,
+        "product_aliases": args.alias or [],
+        "key_features": args.key_feature or [],
+        "product_url": args.product_url,
+    }
+    _, data, _ = _request_json(client, "POST", "/api/reviews/start", json_body=body)
+    suffix = " (already existed)" if data.get("already_exists") else ""
+    return data, f"{data.get('workflow_id')}{suffix}: {data.get('message')}", EXIT_OK
+
+
+def _cmd_search_once(args: argparse.Namespace, client: httpx.Client, **_kw) -> tuple[Any, str, int]:
+    brief = _read_text_arg(args.product_brief, args.brief_file, "product brief")
+    body: Dict[str, Any] = {
+        "account": args.account,
+        "topic": args.topic,
+        "query": args.query,
+        "product_brief": brief,
+        "product_name": args.product_name,
+        "product_aliases": args.alias or [],
+        "key_features": args.key_feature or [],
+        "product_url": args.product_url,
+    }
+    if args.max_results is not None:
+        body["max_results"] = args.max_results
+    _, data, _ = _request_json(client, "POST", "/api/search/once", json_body=body)
+    started = data.get("started_workflow_ids") or []
+    existing = data.get("already_existing_workflow_ids") or []
+    lines = [
+        f"Found {data.get('found_count', 0)} post(s): started {len(started)}, already existing {len(existing)} (cost=${data.get('cost_usd', 0.0):.4f})"
+    ]
+    for wid in started:
+        lines.append(f"  + {wid}")
+    for wid in existing:
+        lines.append(f"  = {wid} (existing)")
+    return data, "\n".join(lines), EXIT_OK
+
+
 def _cmd_reviews_edit(args: argparse.Namespace, client: httpx.Client, **_kw) -> tuple[Any, str, int]:
     new_text = _read_text_arg(args.new_text, args.text_file, "draft text")
     req_id = args.request_id or str(uuid.uuid4())
@@ -546,6 +592,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
+    # single-command local headless stack (`xcf up`)
+    add_up_subparser(sub, common)
+
     # health / budget
     p_health = sub.add_parser("health", help="Check API, Temporal, and SQLite readiness", parents=[common])
     p_health.set_defaults(handler=_cmd_health)
@@ -599,6 +648,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_r_show.add_argument("workflow_id", help="Review workflow ID (review:<account>:<post_id>)")
     p_r_show.set_defaults(handler=_cmd_reviews_show)
 
+    p_r_start = rev_sub.add_parser(
+        "start",
+        help="Start an on-demand review for a single X post URL or numeric post ID",
+        parents=[common],
+    )
+    p_r_start.add_argument("post_url_or_id", help="X status URL or numeric post ID")
+    p_r_start.add_argument("--account", required=True, help="Watched X account handle (with or without @)")
+    p_r_start.add_argument("--topic", required=True, help="Topic label")
+    p_r_start.add_argument("--product-name", required=True, help="Product name")
+    p_r_start.add_argument("--product-url", required=True, help="Product https:// URL")
+    p_r_start.add_argument("--product-brief", default=None, help="Product brief text (or '-' for stdin)")
+    p_r_start.add_argument("--brief-file", default=None, help="Path to a file containing the product brief")
+    p_r_start.add_argument("--alias", action="append", default=[], help="Product alias (repeatable)")
+    p_r_start.add_argument("--key-feature", action="append", default=[], help="Key feature term (repeatable)")
+    p_r_start.set_defaults(handler=_cmd_reviews_start)
+
     p_r_edit = rev_sub.add_parser("edit", help="Edit a review's draft and run the claim gate", parents=[common])
     p_r_edit.add_argument("workflow_id", help="Review workflow ID")
     p_r_edit.add_argument("new_text", nargs="?", default=None, help="New draft text (or '-' for stdin)")
@@ -647,6 +712,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_r_confirm.add_argument("reply_url", help="URL of your posted reply on X")
     p_r_confirm.add_argument("--request-id", default=None, help="Idempotency key (default: random UUID)")
     p_r_confirm.set_defaults(handler=_cmd_reviews_confirm)
+
+    # one-shot search (no persistent watch)
+    p_search = sub.add_parser("search", help="Run ad-hoc one-shot X searches without starting a watch", parents=[common])
+    search_sub = p_search.add_subparsers(dest="search_command", required=True)
+
+    p_s_once = search_sub.add_parser("once", help="Search X once and fan out Review workflows", parents=[common])
+    p_s_once.add_argument("--account", required=True, help="Watched X account handle (with or without @)")
+    p_s_once.add_argument("--topic", required=True, help="Topic label")
+    p_s_once.add_argument("--query", required=True, help="X search query")
+    p_s_once.add_argument("--product-name", required=True, help="Product name")
+    p_s_once.add_argument("--product-url", required=True, help="Product https:// URL")
+    p_s_once.add_argument("--product-brief", default=None, help="Product brief text (or '-' for stdin)")
+    p_s_once.add_argument("--brief-file", default=None, help="Path to a file containing the product brief")
+    p_s_once.add_argument("--alias", action="append", default=[], help="Product alias (repeatable)")
+    p_s_once.add_argument("--key-feature", action="append", default=[], help="Key feature term (repeatable)")
+    p_s_once.add_argument("--max-results", type=int, default=None, help="Maximum posts to fetch (1-100)")
+    p_s_once.set_defaults(handler=_cmd_search_once)
 
     # skipped accounts
     p_skipped = sub.add_parser("skipped", help="Manage global skipped X accounts", parents=[common])

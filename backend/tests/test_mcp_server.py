@@ -44,6 +44,8 @@ EXPECTED_BASE_TOOLS = {
     "xcf_get_watch",
     "xcf_start_watch",
     "xcf_stop_watch",
+    "xcf_start_review",
+    "xcf_search_once",
     "xcf_list_reviews",
     "xcf_get_review",
     "xcf_edit_review",
@@ -623,3 +625,63 @@ def test_connection_error_returns_mcp_is_error():
     assert is_err is True
     assert payload["code"] == "connection_error"
     assert "127.0.0.1:8000" in payload["detail"]
+
+
+def test_mcp_on_demand_start_review_and_search_once(test_client, monkeypatch):
+    from temporalio.service import RPCError, RPCStatusCode
+
+    from backend.adapters import FakeXClient
+
+    started = []
+
+    class _MissingHandle:
+        async def describe(self):
+            raise RPCError("not found", RPCStatusCode.NOT_FOUND, b"")
+
+    class _Temporal:
+        def get_workflow_handle(self, wid):
+            return _MissingHandle()
+
+        async def start_workflow(self, fn, arg, id, task_queue, **kwargs):
+            started.append((id, arg.post, arg.post_id))
+
+    monkeypatch.setattr(api, "temporal_client", _Temporal())
+    monkeypatch.setattr(api, "on_demand_x_client", lambda: FakeXClient())
+
+    server = McpServer(client=test_client)
+
+    is_err, res = _call_tool(
+        server,
+        "xcf_start_review",
+        {
+            "post_url_or_id": "https://x.com/alice_dev/status/1001",
+            "account": "founder",
+            "topic": "distributed systems",
+            "product_brief": "Acme Relay delivers webhooks reliably.",
+            "product_name": "Acme Relay",
+            "product_url": "https://example.com/relay",
+        },
+    )
+    assert is_err is False, res
+    assert res["workflow_id"] == "review:founder:1001"
+    assert res["already_exists"] is False
+    assert started == [("review:founder:1001", None, "1001")]
+
+    started.clear()
+    is_err, res2 = _call_tool(
+        server,
+        "xcf_search_once",
+        {
+            "account": "founder",
+            "topic": "distributed systems",
+            "query": "distributed systems",
+            "product_brief": "Acme Relay delivers webhooks reliably.",
+            "product_name": "Acme Relay",
+            "product_url": "https://example.com/relay",
+            "max_results": 5,
+        },
+    )
+    assert is_err is False, res2
+    assert res2["found_count"] >= 1
+    assert len(res2["started_workflow_ids"]) == res2["found_count"]
+    assert all(post is None for _, post, _ in started)

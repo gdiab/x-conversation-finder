@@ -26,7 +26,9 @@ xcf health --json
 
 - Exit `0`: ready (`"status": "ok"`).
 - Exit `1`: degraded (`temporal_connected: false` or `database_ok: false`).
-- Exit `2`: API unreachable at `$XCF_API_URL` (default `http://127.0.0.1:8000`). Ask the user to start `temporal server start-dev`, `python -m backend.worker`, and `python -m backend.api`.
+- Exit `2`: API unreachable at `$XCF_API_URL` (default `http://127.0.0.1:8000`). Ask the user to start the headless stack with `xcf up` (or `./scripts/run-headless.sh`), which runs Temporal, worker, and API together.
+
+If running via MCP instead of shell CLI, start the zero-dependency stdio MCP server with `xcf-mcp` (or `python -m backend.mcp_server`). All `xcf_*` tools mirror the CLI below; `xcf_approve_review` and `xcf_confirm_posted` are disabled unless `--allow-approve` / `XCF_MCP_ALLOW_APPROVE=true` is explicitly enabled.
 
 ## Core Agent Workflow
 
@@ -53,6 +55,30 @@ xcf watch start \
 
 # Stop a running watch (required before changing a watch's brief or product settings)
 xcf watch stop "watch:<account>:<topic>" --json
+```
+
+For ad-hoc discovery without leaving a 3-hour polling watch running:
+
+```bash
+# One-shot search that fans out deduplicated Review workflows and exits
+xcf search once \
+  --account "<handle>" \
+  --topic "<topic>" \
+  --query "<x search query>" \
+  --product-name "<Product Name>" \
+  --product-url "https://example.com" \
+  --product-brief "<founder-authored product brief>" \
+  --max-results 10 \
+  --json
+
+# Start an on-demand review for one specific X post URL or numeric post ID
+xcf reviews start "https://x.com/<author>/status/<post_id>" \
+  --account "<handle>" \
+  --topic "<topic>" \
+  --product-name "<Product Name>" \
+  --product-url "https://example.com" \
+  --product-brief "<founder-authored product brief>" \
+  --json
 ```
 
 Tip: Use `xcf brief suggest <product_url> --json` to propose founder-checkable brief additions from a product page (check `xcf brief cost --json` first if needed).

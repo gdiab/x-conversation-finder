@@ -24,6 +24,7 @@ dependencies = [
 
 [project.scripts]
 xcf = "backend.cli:main"
+xcf-mcp = "backend.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["backend*"]
