@@ -72,9 +72,18 @@ from backend.skipped_accounts import (
     normalize_handles,
     remove_skipped_accounts,
 )
+from backend.adapters import FakeXClient, HttpXClient
 from backend.adapters.fake_brief_suggester import FakeBriefSuggester
 from backend.adapters.http_page_fetcher import HttpPageFetcher
 from backend.adapters.plain_brief_suggester import PlainBriefSuggester
+from backend.on_demand import (
+    OnDemandError,
+    ProductContext,
+    parse_post_id,
+    search_once_and_start_reviews,
+    start_single_post_review,
+)
+from backend.ports import XClientPort
 from backend.brief_suggestions import (
     BRIEF_TOO_LONG,
     MAX_BRIEF_BYTES,
@@ -102,6 +111,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 temporal_client: Optional[Client] = None
 _plain_brief_suggester: Optional[PlainBriefSuggester] = None
+_http_x_client: Optional[HttpXClient] = None
 
 
 _LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -225,6 +235,43 @@ async def close_brief_suggester() -> None:
                 await result
 
 
+def _get_http_x_client() -> HttpXClient:
+    global _http_x_client
+    if _http_x_client is None:
+        settings = get_settings()
+        if not settings.x_bearer_token:
+            raise ValueError(
+                "Real X client selected but X_BEARER_TOKEN is not configured. "
+                "Set X_BEARER_TOKEN in environment or use x_client_adapter=fake"
+            )
+        _http_x_client = HttpXClient(bearer_token=settings.x_bearer_token)
+    return _http_x_client
+
+
+async def close_on_demand_x_client() -> None:
+    """Close and clear the cached read-only HttpXClient."""
+    global _http_x_client
+    client = _http_x_client
+    _http_x_client = None
+    if client is not None:
+        close = getattr(client, "aclose", None)
+        if callable(close):
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+
+
+def on_demand_x_client() -> XClientPort:
+    """Read-only X client for on-demand endpoints. Follows X_CLIENT_ADAPTER,
+    reusing a singleton HttpXClient in real mode; tests replace this function."""
+    settings = get_settings()
+    if settings.x_client_adapter == "real":
+        return _get_http_x_client()
+    return FakeXClient(
+        e2e_fixtures_path=settings.e2e_x_fixtures_path if settings.e2e_x_fixtures_path else None
+    )
+
+
 # issue #35: how often a WAL checkpoint the startup backfill could not
 # complete is retried
 WAL_CHECKPOINT_RETRY_SEC = 30.0
@@ -280,7 +327,10 @@ async def lifespan(app: FastAPI):
         # Shutdown
         if checkpoint_task is not None:
             checkpoint_task.cancel()
-        await close_brief_suggester()
+        try:
+            await close_brief_suggester()
+        finally:
+            await close_on_demand_x_client()
         logger.info("Shutting down")
 
 
@@ -604,11 +654,10 @@ MAX_PRODUCT_ALIASES = 10
 MAX_KEY_FEATURES = 20
 
 
-class StartWatchRequest(BaseModel):
-    """Request to start a topic watch."""
+class _ProductContextRequest(BaseModel):
+    """Shared validated product/watch fields for watch, on-demand review, and one-shot search."""
     account: str
     topic: str
-    query: str
     product_brief: str
     # issue #12 (George's decision, 2026-11-24): the Start Watch form's
     # "Product name" (required) and "Also called" (optional) fields. The
@@ -646,16 +695,6 @@ class StartWatchRequest(BaseModel):
         if _has_control_chars(topic):
             raise ValueError("Topic cannot contain control characters")
         return topic
-
-    @field_validator("query")
-    @classmethod
-    def query_is_valid(cls, value: str) -> str:
-        query = value.strip()
-        if not query:
-            raise ValueError("Query is required")
-        if len(query) > MAX_QUERY_CHARS:
-            raise ValueError(f"Query must be at most {MAX_QUERY_CHARS} characters")
-        return query
 
     @field_validator("product_brief")
     @classmethod
@@ -724,6 +763,69 @@ class StartWatchRequest(BaseModel):
         if len(features) > MAX_KEY_FEATURES:
             raise ValueError(f"At most {MAX_KEY_FEATURES} key features")
         return features
+
+    def to_product_context(self) -> ProductContext:
+        return ProductContext(
+            account=self.account,
+            topic=self.topic,
+            product_brief=self.product_brief,
+            product_name=self.product_name,
+            product_url=self.product_url,
+            product_aliases=list(self.product_aliases),
+            key_features=list(self.key_features),
+        )
+
+
+class StartWatchRequest(_ProductContextRequest):
+    """Request to start a topic watch."""
+    query: str
+
+    @field_validator("query")
+    @classmethod
+    def query_is_valid(cls, value: str) -> str:
+        query = value.strip()
+        if not query:
+            raise ValueError("Query is required")
+        if len(query) > MAX_QUERY_CHARS:
+            raise ValueError(f"Query must be at most {MAX_QUERY_CHARS} characters")
+        return query
+
+
+class StartReviewRequest(_ProductContextRequest):
+    """Request to start an on-demand review for a single X post."""
+    post_url_or_id: str
+
+    @field_validator("post_url_or_id")
+    @classmethod
+    def post_url_or_id_is_valid(cls, value: str) -> str:
+        parse_post_id(value)
+        return value.strip()
+
+    @property
+    def post_id(self) -> str:
+        return parse_post_id(self.post_url_or_id)
+
+
+class StartReviewResponse(BaseModel):
+    """Response from starting an on-demand single-post review."""
+    workflow_id: str
+    post_id: str
+    already_exists: bool
+    cost_usd: float = 0.0
+    message: str
+
+
+class SearchOnceRequest(StartWatchRequest):
+    """Request for a one-shot X search and review fan-out (no persistent watch)."""
+    max_results: Optional[int] = Field(default=None, ge=1, le=100)
+
+
+class SearchOnceResponse(BaseModel):
+    """Response from a one-shot X search and review fan-out."""
+    found_count: int
+    started_workflow_ids: List[str]
+    already_existing_workflow_ids: List[str]
+    cost_usd: float
 
 
 class StartWatchResponse(BaseModel):
@@ -1200,6 +1302,51 @@ async def list_reviews(
         for key, value in headers.items():
             response.headers[key] = value
     return payload
+
+
+@app.post("/api/reviews/start", response_model=StartReviewResponse)
+async def start_review(request: StartReviewRequest):
+    """Fetch a single X post (read-only), store it in SQLite, and start a
+    text-free ReviewWorkflow without creating a TopicWatch."""
+    if not temporal_client:
+        return temporal_not_connected()
+
+    try:
+        result = await start_single_post_review(
+            post_url_or_id=request.post_url_or_id,
+            context=request.to_product_context(),
+            temporal_client=temporal_client,
+            x_client_factory=on_demand_x_client,
+        )
+        return StartReviewResponse(**result)
+    except OnDemandError as e:
+        return error_response(e.status_code, e.code, e.detail, **e.extra)
+    except Exception as e:
+        logger.error("Start review failed for %s: %s", request.post_id, e, exc_info=e)
+        return error_response(500, "server_error", f"Failed to start review: {e}")
+
+
+@app.post("/api/search/once", response_model=SearchOnceResponse)
+async def search_once(request: SearchOnceRequest):
+    """Run a single read-only X recent search and fan out text-free ReviewWorkflows
+    without starting a persistent TopicWatch."""
+    if not temporal_client:
+        return temporal_not_connected()
+
+    try:
+        result = await search_once_and_start_reviews(
+            query=request.query,
+            max_results=request.max_results,
+            context=request.to_product_context(),
+            temporal_client=temporal_client,
+            x_client_factory=on_demand_x_client,
+        )
+        return SearchOnceResponse(**result)
+    except OnDemandError as e:
+        return error_response(e.status_code, e.code, e.detail, **e.extra)
+    except Exception as e:
+        logger.error("One-shot search failed for account %s: %s", request.account, e, exc_info=e)
+        return error_response(500, "server_error", f"Failed to run one-shot search: {e}")
 
 
 @app.post("/api/reviews/{workflow_id}/approve")
