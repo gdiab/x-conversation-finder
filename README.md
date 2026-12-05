@@ -60,6 +60,36 @@ npm run dev
 
 Then open `http://localhost:3000` to use the review UI.
 
+### Headless CLI & Agent Usage
+
+You can run the backend without the frontend (`temporal server start-dev` + `python -m backend.worker` + `python -m backend.api`) and drive everything from the CLI or an agent:
+
+```bash
+# Install the `xcf` console script into your virtualenv (optional; `python -m backend.cli` also works directly)
+pip install -e . --no-deps
+
+# Check readiness & budget
+xcf health --json
+xcf budget --json
+
+# Manage watches
+xcf watch list --json
+xcf watch start --account founder --topic "distributed systems" --query "distributed systems reliability" \
+  --product-name "Acme Relay" --product-url "https://example.com/relay" \
+  --product-brief "Acme Relay delivers webhooks reliably." --json
+xcf watch stop "watch:founder:distributed systems" --json
+
+# Triage pending reviews, steer drafts, and open a pre-filled X Web Intent reply composer
+xcf reviews list --status pending --sort priority --limit 10 --json
+xcf reviews nudge "review:founder:<post_id>" "Make it shorter" --json
+xcf reviews open "review:founder:<post_id>" --copy
+
+# After posting manually on X, approve and confirm to start the 3-day follow-up check
+xcf reviews approve "review:founder:<post_id>" "https://x.com/founder/status/<reply_id>" --confirm
+```
+
+An agent skill for Claude Code, Codex, Antigravity, and other CLI agents lives at [skills/x-conversation-finder/SKILL.md](skills/x-conversation-finder/SKILL.md).
+
 ## Architecture
 
 See [Temporal Architecture Overview](docs/temporal-architecture-overview.md) for the full diagram and durable-execution patterns.
