@@ -1,7 +1,7 @@
 import { act, fireEvent, render as rtlRender, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ReviewCard, safeHttpsUrl, xLength } from './ReviewCard';
+import { buildReplyIntentUrl, ReviewCard, safeHttpsUrl, xLength } from './ReviewCard';
 import { approveReview, editReview, nudgeReview, ReviewApiError, skipReview } from '../api/client';
 import {
   makeCard,
@@ -980,5 +980,45 @@ describe('safeHttpsUrl and external link sanitization', () => {
     expect(replyLinks[0]).toHaveAttribute('href', 'https://x.com/safeuser/status/1');
     expect(detail().getByText('Unsafe reply')).toBeInTheDocument();
     expect(detail().getByText('HTTP reply')).toBeInTheDocument();
+  });
+});
+
+describe('buildReplyIntentUrl and Reply on X link', () => {
+  it('builds a pre-filled X Web Intent URL and returns null when removed or missing data', () => {
+    const url = buildReplyIntentUrl('12345', 'Helpful reply text. https://example.com/relay', false);
+    expect(url).not.toBeNull();
+    const parsed = new URL(url!);
+    expect(parsed.origin).toBe('https://x.com');
+    expect(parsed.pathname).toBe('/intent/post');
+    expect(parsed.searchParams.get('in_reply_to')).toBe('12345');
+    expect(parsed.searchParams.get('text')).toBe('Helpful reply text. https://example.com/relay');
+
+    expect(buildReplyIntentUrl('12345', 'Helpful reply text.', true)).toBeNull();
+    expect(buildReplyIntentUrl('12345', '[removed - post deleted]', false)).toBeNull();
+    expect(buildReplyIntentUrl('12345', '   ', false)).toBeNull();
+    expect(buildReplyIntentUrl('', 'Helpful reply text.', false)).toBeNull();
+  });
+
+  it('renders Reply on X link next to Copy Draft for live cards and omits it for removed posts', () => {
+    const liveCard = makeCard({
+      status: 'pending',
+      evidence: makeEvidence({ draft: makeDraft({ text: 'Try idempotency keys.' }) }),
+    });
+    const { unmount } = render(<ReviewCard card={liveCard} onUpdate={vi.fn()} />);
+    const link = detail().getByRole('link', { name: /Reply on X/ });
+    const parsed = new URL(link.getAttribute('href')!);
+    expect(parsed.origin).toBe('https://x.com');
+    expect(parsed.pathname).toBe('/intent/post');
+    expect(parsed.searchParams.get('in_reply_to')).toBe(liveCard.post.id);
+    expect(parsed.searchParams.get('text')).toBe('Try idempotency keys.');
+    unmount();
+
+    const removedCard = makeCard({
+      status: 'pending',
+      post: { ...liveCard.post, text_removed: true, text: '[removed - post deleted]' },
+      evidence: makeEvidence({ draft: makeDraft({ text: '[removed - post deleted]' }) }),
+    });
+    render(<ReviewCard card={removedCard} onUpdate={vi.fn()} />);
+    expect(detail().queryByRole('link', { name: /Reply on X/ })).not.toBeInTheDocument();
   });
 });

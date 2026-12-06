@@ -18,17 +18,19 @@ import math
 import sys
 import time
 import unicodedata
-from typing import List, Optional
-from urllib.parse import urlsplit
+from typing import Annotated, Any, Dict, List, Literal, Optional
+from urllib.parse import quote, urlencode, urlsplit
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import text as sql_text
+from temporalio.api.workflowservice.v1 import GetSystemInfoRequest
 from temporalio.client import Client, WorkflowExecutionStatus, WorkflowUpdateFailedError
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
@@ -59,7 +61,7 @@ from backend.activities.store_activities import (
 )
 from backend import review_docs
 from backend.gate.failures import DraftFailures, nudge_rejection_message, nudge_rejection_reasons
-from backend.database import init_db
+from backend.database import db_session, init_db
 from backend.gate.product_link import product_url_error
 from backend.gate.written_check import MAX_FEATURE_TERM_WORDS, clean_feature_terms, feature_term_words
 from backend.budget import get_today_budget
@@ -70,9 +72,18 @@ from backend.skipped_accounts import (
     normalize_handles,
     remove_skipped_accounts,
 )
+from backend.adapters import FakeXClient, HttpXClient
 from backend.adapters.fake_brief_suggester import FakeBriefSuggester
 from backend.adapters.http_page_fetcher import HttpPageFetcher
 from backend.adapters.plain_brief_suggester import PlainBriefSuggester
+from backend.on_demand import (
+    OnDemandError,
+    ProductContext,
+    parse_post_id,
+    search_once_and_start_reviews,
+    start_single_post_review,
+)
+from backend.ports import XClientPort
 from backend.brief_suggestions import (
     BRIEF_TOO_LONG,
     MAX_BRIEF_BYTES,
@@ -100,6 +111,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 temporal_client: Optional[Client] = None
 _plain_brief_suggester: Optional[PlainBriefSuggester] = None
+_http_x_client: Optional[HttpXClient] = None
 
 
 _LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -223,6 +235,43 @@ async def close_brief_suggester() -> None:
                 await result
 
 
+def _get_http_x_client() -> HttpXClient:
+    global _http_x_client
+    if _http_x_client is None:
+        settings = get_settings()
+        if not settings.x_bearer_token:
+            raise ValueError(
+                "Real X client selected but X_BEARER_TOKEN is not configured. "
+                "Set X_BEARER_TOKEN in environment or use x_client_adapter=fake"
+            )
+        _http_x_client = HttpXClient(bearer_token=settings.x_bearer_token)
+    return _http_x_client
+
+
+async def close_on_demand_x_client() -> None:
+    """Close and clear the cached read-only HttpXClient."""
+    global _http_x_client
+    client = _http_x_client
+    _http_x_client = None
+    if client is not None:
+        close = getattr(client, "aclose", None)
+        if callable(close):
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+
+
+def on_demand_x_client() -> XClientPort:
+    """Read-only X client for on-demand endpoints. Follows X_CLIENT_ADAPTER,
+    reusing a singleton HttpXClient in real mode; tests replace this function."""
+    settings = get_settings()
+    if settings.x_client_adapter == "real":
+        return _get_http_x_client()
+    return FakeXClient(
+        e2e_fixtures_path=settings.e2e_x_fixtures_path if settings.e2e_x_fixtures_path else None
+    )
+
+
 # issue #35: how often a WAL checkpoint the startup backfill could not
 # complete is retried
 WAL_CHECKPOINT_RETRY_SEC = 30.0
@@ -278,7 +327,10 @@ async def lifespan(app: FastAPI):
         # Shutdown
         if checkpoint_task is not None:
             checkpoint_task.cancel()
-        await close_brief_suggester()
+        try:
+            await close_brief_suggester()
+        finally:
+            await close_on_demand_x_client()
         logger.info("Shutting down")
 
 
@@ -499,6 +551,83 @@ def validate_review_workflow_id(workflow_id: str) -> Optional[JSONResponse]:
     return None
 
 
+def validate_watch_workflow_id(workflow_id: str) -> Optional[JSONResponse]:
+    """Validate a watch workflow_id path parameter (watch:{account}:{topic}).
+
+    Topics may hold '/', ':', '?' and '#' (as StartWatchRequest allows), so
+    unlike review ids we validate the watch prefix, X handle, topic bounds,
+    and absence of control characters.
+    """
+    if not workflow_id or _has_control_chars(workflow_id):
+        return error_response(400, "invalid_request", "Invalid watch workflow_id")
+    parts = workflow_id.split(":", 2)
+    if len(parts) != 3 or parts[0] != "watch":
+        return error_response(400, "invalid_request", "Invalid watch workflow_id")
+    account, topic = parts[1], parts[2]
+    if not HANDLE_PATTERN.match(account):
+        return error_response(400, "invalid_request", "Invalid watch workflow_id")
+    if not topic.strip() or len(topic) > MAX_TOPIC_CHARS:
+        return error_response(400, "invalid_request", "Invalid watch workflow_id")
+    return None
+
+
+HEALTH_CHECK_TIMEOUT_SEC = 2.0
+
+
+def _check_database_health() -> bool:
+    """Lightweight SQLite connectivity check (run off the event loop)."""
+    try:
+        with db_session() as db:
+            db.execute(sql_text("SELECT 1")).scalar()
+        return True
+    except Exception as e:
+        logger.warning("Database health check failed: %s", e)
+        return False
+
+
+async def _check_temporal_health() -> bool:
+    """Check whether the Temporal client is connected and responsive."""
+    if temporal_client is None:
+        return False
+    workflow_service = getattr(temporal_client, "workflow_service", None)
+    if workflow_service is None:
+        return True
+    try:
+        await asyncio.wait_for(
+            workflow_service.get_system_info(GetSystemInfoRequest()),
+            timeout=HEALTH_CHECK_TIMEOUT_SEC,
+        )
+        return True
+    except Exception as e:
+        logger.warning("Temporal health check failed: %s", e)
+        return False
+
+
+@app.get("/api/health")
+async def get_health():
+    """Readiness check for local agents, CLIs, and process supervisors."""
+    settings = get_settings()
+    database_ok, temporal_connected = await asyncio.gather(
+        asyncio.to_thread(_check_database_health),
+        _check_temporal_health(),
+    )
+    healthy = database_ok and temporal_connected
+    payload = {
+        "status": "ok" if healthy else "degraded",
+        "temporal_connected": temporal_connected,
+        "database_ok": database_ok,
+        "adapters": {
+            "x_client": settings.x_client_adapter,
+            "reply_agent": settings.reply_agent_adapter,
+            "draft_mode": settings.draft_mode,
+        },
+    }
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content=payload,
+    )
+
+
 def _etag_for_reviews(payload: dict) -> str:
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return f'"{hashlib.sha256(encoded).hexdigest()[:32]}"'
@@ -525,11 +654,10 @@ MAX_PRODUCT_ALIASES = 10
 MAX_KEY_FEATURES = 20
 
 
-class StartWatchRequest(BaseModel):
-    """Request to start a topic watch."""
+class _ProductContextRequest(BaseModel):
+    """Shared validated product/watch fields for watch, on-demand review, and one-shot search."""
     account: str
     topic: str
-    query: str
     product_brief: str
     # issue #12 (George's decision, 2026-11-24): the Start Watch form's
     # "Product name" (required) and "Also called" (optional) fields. The
@@ -567,16 +695,6 @@ class StartWatchRequest(BaseModel):
         if _has_control_chars(topic):
             raise ValueError("Topic cannot contain control characters")
         return topic
-
-    @field_validator("query")
-    @classmethod
-    def query_is_valid(cls, value: str) -> str:
-        query = value.strip()
-        if not query:
-            raise ValueError("Query is required")
-        if len(query) > MAX_QUERY_CHARS:
-            raise ValueError(f"Query must be at most {MAX_QUERY_CHARS} characters")
-        return query
 
     @field_validator("product_brief")
     @classmethod
@@ -645,6 +763,69 @@ class StartWatchRequest(BaseModel):
         if len(features) > MAX_KEY_FEATURES:
             raise ValueError(f"At most {MAX_KEY_FEATURES} key features")
         return features
+
+    def to_product_context(self) -> ProductContext:
+        return ProductContext(
+            account=self.account,
+            topic=self.topic,
+            product_brief=self.product_brief,
+            product_name=self.product_name,
+            product_url=self.product_url,
+            product_aliases=list(self.product_aliases),
+            key_features=list(self.key_features),
+        )
+
+
+class StartWatchRequest(_ProductContextRequest):
+    """Request to start a topic watch."""
+    query: str
+
+    @field_validator("query")
+    @classmethod
+    def query_is_valid(cls, value: str) -> str:
+        query = value.strip()
+        if not query:
+            raise ValueError("Query is required")
+        if len(query) > MAX_QUERY_CHARS:
+            raise ValueError(f"Query must be at most {MAX_QUERY_CHARS} characters")
+        return query
+
+
+class StartReviewRequest(_ProductContextRequest):
+    """Request to start an on-demand review for a single X post."""
+    post_url_or_id: str
+
+    @field_validator("post_url_or_id")
+    @classmethod
+    def post_url_or_id_is_valid(cls, value: str) -> str:
+        parse_post_id(value)
+        return value.strip()
+
+    @property
+    def post_id(self) -> str:
+        return parse_post_id(self.post_url_or_id)
+
+
+class StartReviewResponse(BaseModel):
+    """Response from starting an on-demand single-post review."""
+    workflow_id: str
+    post_id: str
+    already_exists: bool
+    cost_usd: float = 0.0
+    message: str
+
+
+class SearchOnceRequest(StartWatchRequest):
+    """Request for a one-shot X search and review fan-out (no persistent watch)."""
+    max_results: Optional[int] = Field(default=None, ge=1, le=100)
+
+
+class SearchOnceResponse(BaseModel):
+    """Response from a one-shot X search and review fan-out."""
+    found_count: int
+    started_workflow_ids: List[str]
+    already_existing_workflow_ids: List[str]
+    cost_usd: float
 
 
 class StartWatchResponse(BaseModel):
@@ -880,13 +1061,184 @@ async def list_watches():
     }
 
 
+_WORKFLOW_STATUS_NAMES = {
+    WorkflowExecutionStatus.RUNNING: "running",
+    WorkflowExecutionStatus.COMPLETED: "completed",
+    WorkflowExecutionStatus.FAILED: "failed",
+    WorkflowExecutionStatus.CANCELED: "canceled",
+    WorkflowExecutionStatus.TERMINATED: "terminated",
+    WorkflowExecutionStatus.CONTINUED_AS_NEW: "continued_as_new",
+    WorkflowExecutionStatus.TIMED_OUT: "timed_out",
+}
+
+
+@app.post("/api/watches/{workflow_id:path}/stop")
+async def stop_watch(workflow_id: str):
+    """Send a stop signal to a running TopicWatch workflow."""
+    invalid = validate_watch_workflow_id(workflow_id)
+    if invalid is not None:
+        return invalid
+    if not temporal_client:
+        return temporal_not_connected()
+
+    try:
+        handle = temporal_client.get_workflow_handle(workflow_id)
+        await handle.signal("stop")
+        return {"workflow_id": workflow_id, "message": "Stop requested"}
+    except Exception as e:
+        if isinstance(e, RPCError) and e.status == RPCStatusCode.NOT_FOUND:
+            return error_response(404, "not_found", f"Watch not found or no longer running: {e.message}")
+        logger.error("Stop watch failed for %s: %s", workflow_id, e, exc_info=e)
+        return error_response(500, "server_error", f"Failed to stop watch: {e}")
+
+
+@app.get("/api/watches/{workflow_id:path}")
+async def get_watch(workflow_id: str):
+    """Describe one TopicWatch workflow and (when running) its search health."""
+    invalid = validate_watch_workflow_id(workflow_id)
+    if invalid is not None:
+        return invalid
+    if not temporal_client:
+        return temporal_not_connected()
+
+    try:
+        handle = temporal_client.get_workflow_handle(workflow_id)
+        desc = await handle.describe()
+    except Exception as e:
+        if isinstance(e, RPCError) and e.status == RPCStatusCode.NOT_FOUND:
+            return error_response(404, "not_found", f"Watch not found: {e.message}")
+        logger.error("Describe watch failed for %s: %s", workflow_id, e, exc_info=e)
+        return error_response(500, "server_error", f"Failed to describe watch: {e}")
+
+    state = _WORKFLOW_STATUS_NAMES.get(desc.status, "unknown")
+    watch_status, status_error = (
+        await _watch_status(desc.id, desc.run_id) if state == "running" else (None, None)
+    )
+    row = _watch_row(desc, state, watch_status, status_error)
+    if desc.close_time:
+        row["closed_at"] = desc.close_time.isoformat()
+    return row
+
+
+def build_reply_intent_url(post_id: Optional[str], draft_text: Optional[str]) -> Optional[str]:
+    """Build a pre-filled X Web Intent URL for replying by hand (ADR-0004).
+
+    Never produces a URL for a missing/removed post or empty/redacted draft.
+    """
+    if (
+        not isinstance(post_id, str)
+        or not post_id.strip()
+        or not isinstance(draft_text, str)
+        or not draft_text.strip()
+        or draft_text == POST_TEXT_REMOVED
+    ):
+        return None
+    params = urlencode({"in_reply_to": post_id.strip(), "text": draft_text}, quote_via=quote)
+    return f"https://x.com/intent/post?{params}"
+
+
+def _review_card_account(card: Dict[str, Any]) -> str:
+    workflow_id = card.get("workflow_id")
+    if not isinstance(workflow_id, str):
+        return ""
+    parts = workflow_id.split(":", 2)
+    return parts[1].lower() if len(parts) == 3 and parts[0] == "review" else ""
+
+
+def _card_confidence(card: Dict[str, Any]) -> float:
+    evidence = card.get("evidence")
+    score = evidence.get("confidence_score") if isinstance(evidence, dict) else None
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or math.isnan(score):
+        return 0.0
+    return float(score)
+
+
+def _card_queue_priority(card: Dict[str, Any]) -> float:
+    priority = card.get("queue_priority")
+    if isinstance(priority, bool) or not isinstance(priority, (int, float)) or math.isnan(priority):
+        return _card_confidence(card)
+    return float(priority)
+
+
+def compact_review_card(card: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a slim, context-efficient representation of a review card for
+    agents and CLIs while preserving removal redactions."""
+    post = card.get("post") if isinstance(card.get("post"), dict) else {}
+    evidence = card.get("evidence") if isinstance(card.get("evidence"), dict) else {}
+    draft = evidence.get("draft") if isinstance(evidence.get("draft"), dict) else None
+    reach = card.get("reach") if isinstance(card.get("reach"), dict) else None
+    text_removed = bool(post.get("text_removed"))
+    post_id = post.get("id")
+
+    compact_post: Dict[str, Any] = {
+        "id": post_id,
+        "text": post.get("text"),
+        "text_removed": text_removed,
+        "created_at": post.get("created_at"),
+    }
+    if not text_removed:
+        author = post.get("author") if isinstance(post.get("author"), dict) else None
+        compact_post["url"] = post.get("url")
+        compact_post["author"] = (
+            {
+                "username": author.get("username"),
+                "name": author.get("name"),
+                "followers_count": author.get("followers_count"),
+            }
+            if author is not None
+            else None
+        )
+
+    draft_text = draft.get("text") if draft is not None else None
+    compact_draft = None
+    if draft is not None:
+        gate = draft.get("claim_gate") if isinstance(draft.get("claim_gate"), dict) else None
+        compact_draft = {
+            "text": draft_text,
+            "mode": draft.get("mode"),
+            "gate_passed": gate.get("passed") if gate is not None else None,
+            "edited_text_gate_state": card.get("edited_text_gate_state"),
+        }
+
+    reply_intent_url = (
+        None if text_removed else build_reply_intent_url(post_id, draft_text)
+    )
+
+    return {
+        "workflow_id": card.get("workflow_id"),
+        "status": card.get("status"),
+        "created_at": card.get("created_at"),
+        "updated_at": card.get("updated_at"),
+        "post": compact_post,
+        "matched_topic": evidence.get("matched_topic"),
+        "why_it_fits": evidence.get("why_it_fits"),
+        "confidence_score": evidence.get("confidence_score"),
+        "reach_score": reach.get("score") if reach is not None else None,
+        "reach_highlighted": bool(card.get("reach_highlighted")),
+        "queue_priority": card.get("queue_priority"),
+        "draft": compact_draft,
+        "skip_reason": card.get("skip_reason"),
+        "posted_url": card.get("posted_url"),
+        "reply_post_id": card.get("reply_post_id"),
+        "reply_intent_url": reply_intent_url,
+    }
+
+
 @app.get("/api/reviews")
 async def list_reviews(
     status: Optional[str] = None,
+    account: Optional[str] = None,
+    topic: Optional[str] = None,
+    min_confidence: Annotated[Optional[float], Query(ge=0.0, le=1.0)] = None,
+    sort: Annotated[Optional[Literal["priority", "newest", "confidence"]], Query()] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[Optional[int], Query(ge=1, le=500)] = None,
+    compact: Annotated[bool, Query()] = False,
     if_none_match: Optional[str] = Header(default=None),
     response: Response = None,
 ):
-    """List review cards, optionally filtered by status, with ETag support."""
+    """List review cards with optional filtering, sorting, pagination, compact
+    mode, and ETag support."""
     cards = await asyncio.to_thread(get_all_cards)
     if isinstance(status, str) and status.strip():
         wanted = status.strip().lower()
@@ -895,18 +1247,106 @@ async def list_reviews(
         else:
             cards = [c for c in cards if c.get("status") == wanted]
 
+    if isinstance(account, str) and account.strip():
+        wanted_account = account.strip().lstrip("@").lower()
+        cards = [c for c in cards if _review_card_account(c) == wanted_account]
+
+    if isinstance(topic, str) and topic.strip():
+        wanted_topic = topic.strip().lower()
+        filtered_topic = []
+        for card in cards:
+            evidence = card.get("evidence") if isinstance(card.get("evidence"), dict) else {}
+            matched = evidence.get("matched_topic")
+            if isinstance(matched, str) and matched != POST_TEXT_REMOVED and wanted_topic in matched.lower():
+                filtered_topic.append(card)
+        cards = filtered_topic
+
+    if min_confidence is not None:
+        cards = [c for c in cards if _card_confidence(c) >= min_confidence]
+
+    if sort == "priority":
+        pending = [c for c in cards if c.get("status") == "pending"]
+        other = [c for c in cards if c.get("status") != "pending"]
+        pending.sort(key=lambda c: c.get("created_at") or "", reverse=True)
+        pending.sort(key=_card_queue_priority, reverse=True)
+        other.sort(key=lambda c: c.get("created_at") or "", reverse=True)
+        cards = pending + other
+    elif sort == "newest":
+        cards.sort(key=lambda c: c.get("created_at") or "", reverse=True)
+    elif sort == "confidence":
+        cards.sort(key=lambda c: c.get("created_at") or "", reverse=True)
+        cards.sort(key=_card_confidence, reverse=True)
+
+    total_count = len(cards)
+    if offset:
+        cards = cards[offset:]
+    if limit is not None:
+        cards = cards[:limit]
+    if compact:
+        cards = [compact_review_card(c) for c in cards]
+
     # get_all_cards() returns dicts directly (NN1: no double JSON encoding)
     payload = {
         "cards": cards,
         "count": len(cards),
     }
     etag = _etag_for_reviews(payload)
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "no-cache",
+        "X-Total-Count": str(total_count),
+    }
     if _etag_matches(if_none_match, etag):
-        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        return Response(status_code=304, headers=headers)
     if response is not None:
-        response.headers["ETag"] = etag
-        response.headers["Cache-Control"] = "no-cache"
+        for key, value in headers.items():
+            response.headers[key] = value
     return payload
+
+
+@app.post("/api/reviews/start", response_model=StartReviewResponse)
+async def start_review(request: StartReviewRequest):
+    """Fetch a single X post (read-only), store it in SQLite, and start a
+    text-free ReviewWorkflow without creating a TopicWatch."""
+    if not temporal_client:
+        return temporal_not_connected()
+
+    try:
+        result = await start_single_post_review(
+            post_url_or_id=request.post_url_or_id,
+            context=request.to_product_context(),
+            temporal_client=temporal_client,
+            x_client_factory=on_demand_x_client,
+        )
+        return StartReviewResponse(**result)
+    except OnDemandError as e:
+        return error_response(e.status_code, e.code, e.detail, **e.extra)
+    except Exception as e:
+        logger.error("Start review failed for %s: %s", request.post_id, e, exc_info=e)
+        return error_response(500, "server_error", f"Failed to start review: {e}")
+
+
+@app.post("/api/search/once", response_model=SearchOnceResponse)
+async def search_once(request: SearchOnceRequest):
+    """Run a single read-only X recent search and fan out text-free ReviewWorkflows
+    without starting a persistent TopicWatch."""
+    if not temporal_client:
+        return temporal_not_connected()
+
+    try:
+        result = await search_once_and_start_reviews(
+            query=request.query,
+            max_results=request.max_results,
+            context=request.to_product_context(),
+            temporal_client=temporal_client,
+            x_client_factory=on_demand_x_client,
+        )
+        return SearchOnceResponse(**result)
+    except OnDemandError as e:
+        return error_response(e.status_code, e.code, e.detail, **e.extra)
+    except Exception as e:
+        logger.error("One-shot search failed for account %s: %s", request.account, e, exc_info=e)
+        return error_response(500, "server_error", f"Failed to run one-shot search: {e}")
 
 
 @app.post("/api/reviews/{workflow_id}/approve")
@@ -1029,6 +1469,49 @@ async def nudge_review(workflow_id: str, request: NudgeRequest):
     
     except Exception as e:
         return await asyncio.to_thread(review_error_response, e, "Nudge", workflow_id)
+
+
+@app.get("/api/reviews/{workflow_id}/reply-intent")
+async def get_review_reply_intent(workflow_id: str):
+    """Return the current draft and a pre-filled X Web Intent URL for posting
+    by hand (ADR-0004), respecting post-removal redaction."""
+    invalid = validate_review_workflow_id(workflow_id)
+    if invalid is not None:
+        return invalid
+    if not temporal_client:
+        return temporal_not_connected()
+
+    try:
+        handle = temporal_client.get_workflow_handle(workflow_id)
+        card = await handle.query("get_card")
+    except Exception as e:
+        return await asyncio.to_thread(review_error_response, e, "Get reply intent")
+    if card.get("text_free"):
+        card = await asyncio.to_thread(text_free_card, workflow_id, card)
+    card = await asyncio.to_thread(apply_stored_removal, workflow_id, card)
+
+    if card.get("in_progress"):
+        return error_response(409, "not_ready", "Review is still in progress and has no draft yet.")
+    post = card.get("post") if isinstance(card.get("post"), dict) else {}
+    if post.get("text_removed"):
+        return error_response(409, "post_removed", "The target post was removed.")
+    evidence = card.get("evidence") if isinstance(card.get("evidence"), dict) else {}
+    draft = evidence.get("draft") if isinstance(evidence.get("draft"), dict) else None
+    draft_text = draft.get("text") if draft is not None else None
+    post_id = post.get("id")
+    reply_intent_url = build_reply_intent_url(post_id, draft_text)
+    if reply_intent_url is None:
+        return error_response(409, "not_ready", "Review does not have a draft ready to post.")
+
+    return {
+        "workflow_id": workflow_id,
+        "status": card.get("status"),
+        "post_id": post_id,
+        "post_url": post.get("url"),
+        "draft_text": draft_text,
+        "draft_gate_state": card.get("edited_text_gate_state"),
+        "reply_intent_url": reply_intent_url,
+    }
 
 
 @app.get("/api/reviews/{workflow_id}")

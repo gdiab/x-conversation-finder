@@ -50,6 +50,8 @@ export function xLength(text: string, productUrl?: string | null): number {
   return text.trim().length;
 }
 
+const POST_TEXT_REMOVED = '[removed - post deleted]';
+
 /** Return the URL only when it parses as an https: URL; otherwise null. */
 export function safeHttpsUrl(url?: string | null): string | null {
   if (!url) return null;
@@ -61,6 +63,19 @@ export function safeHttpsUrl(url?: string | null): string | null {
   } catch {
     return null;
   }
+}
+
+/** Build a pre-filled X Web Intent reply URL for manual posting (ADR-0004). */
+export function buildReplyIntentUrl(
+  postId?: string | null,
+  draftText?: string | null,
+  textRemoved?: boolean,
+): string | null {
+  if (textRemoved) return null;
+  const id = postId?.trim();
+  if (!id || !draftText || !draftText.trim() || draftText === POST_TEXT_REMOVED) return null;
+  const params = new URLSearchParams({ in_reply_to: id, text: draftText });
+  return `https://x.com/intent/post?${params.toString()}`;
 }
 
 /** A "try again" notice for a not_ready/busy response, or null if the error is a real failure. */
@@ -123,6 +138,7 @@ export function ReviewCard({ card, onUpdate }: ReviewCardProps) {
   // that still has them (a stale response) does not show them once removed.
   const author = textRemoved ? undefined : card.post.author;
   const postUrl = textRemoved ? null : safeHttpsUrl(card.post.url);
+  const replyIntentUrl = buildReplyIntentUrl(card.post.id, draftText, textRemoved);
   // The author's thread around the post; a removal takes it with the post
   const thread = textRemoved ? null : card.evidence.author_thread;
   const inThread = threadShown(thread);
@@ -471,9 +487,16 @@ export function ReviewCard({ card, onUpdate }: ReviewCardProps) {
                 <div>
                   {/* A written draft or an edit can have line breaks; show them as they will be posted */}
                   <div className="rq-draft">{draft.text}</div>
-                  <Button size="sm" variant="ghost" onClick={() => copyToClipboard(card.evidence.draft?.text || '')}>
-                    Copy Draft
-                  </Button>
+                  <div className="rq-row">
+                    <Button size="sm" variant="ghost" onClick={() => copyToClipboard(card.evidence.draft?.text || '')}>
+                      Copy Draft
+                    </Button>
+                    {replyIntentUrl && (
+                      <a href={replyIntentUrl} target="_blank" rel="noopener noreferrer" className="app-link">
+                        Reply on X →
+                      </a>
+                    )}
+                  </div>
                   {draft.steers_applied.length > 0 && (
                     <div className="ev-note">
                       Steers applied: {draft.steers_applied.join(', ')}
