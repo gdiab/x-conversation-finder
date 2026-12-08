@@ -167,6 +167,9 @@ def test_the_port_and_the_activity_input_have_no_field_for_the_post_the_plan_or_
         # issue #41: the watch's product URL, taken off the text before the
         # check and appended to a passing draft after it; never sent to the checker
         "product_url",
+        # issue #65: the watch's related links, the same way. The link a model
+        # draft gets is the one its stored plan picked, read after the check
+        "related_links",
     }
     assert list(ClaimCheckerPort.check.__code__.co_varnames[:3]) == ["self", "request", "idempotency_key"]
 

@@ -38,6 +38,7 @@ def _is_budget_exceeded(error: Exception) -> bool:
 
 with workflow.unsafe.imports_passed_through():
     from backend.activities import SearchRecentInput, SearchRecentOutput
+    from backend.models import RelatedLink
     from backend.workflows.review import ReviewWorkflow, ReviewInput, ReviewConfig
     from temporalio.workflow import ParentClosePolicy
     from backend.config.confidence import CONFIDENCE_THRESHOLD
@@ -106,6 +107,9 @@ class TopicWatchInput:
     # it to drafts that name the product. None for a watch started before
     # the field existed: its Reviews' drafts get no link.
     product_url: Optional[str] = None
+    # issue #65: the form's related links, passed to each Review; its reply
+    # plan picks the one that fits the post. None for a watch without them.
+    related_links: Optional[list[RelatedLink]] = None
     # Failed searches in a row (transient errors only; a successful search
     # resets it), the last one's error and its time (ISO 8601, UTC). Carried
     # through Continue-As-New so the review app's warning survives it.
@@ -266,6 +270,7 @@ class TopicWatchWorkflow:
                                 product_aliases=input.product_aliases,
                                 key_features=input.key_features,
                                 product_url=input.product_url,
+                                related_links=input.related_links,
                             ),
                             id=review_id,
                             parent_close_policy=ParentClosePolicy.ABANDON,
@@ -346,6 +351,7 @@ class TopicWatchWorkflow:
                 product_aliases=input.product_aliases,
                 key_features=input.key_features,
                 product_url=input.product_url,
+                related_links=input.related_links,
                 consecutive_search_failures=self.consecutive_search_failures,
                 last_search_error=self.last_search_error,
                 last_search_error_at=self.last_search_error_at,

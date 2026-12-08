@@ -119,6 +119,7 @@ def _is_post_removed(error: ActivityError) -> bool:
 
 with workflow.unsafe.imports_passed_through():
     from backend.models import (
+        RelatedLink,
         ReviewCard,
         Post,
         Evidence,
@@ -244,6 +245,10 @@ class ReviewInput:
     # by a watch without it: their drafts get no link, as before. A Review
     # whose input carries the post (recorded before issue #23) never has one.
     product_url: Optional[str] = None
+    # issue #65: the watch's related links. The reply plan picks one, which
+    # a passing draft that names the product gets instead of the product URL.
+    # None on Reviews started by a watch without them.
+    related_links: Optional[List[RelatedLink]] = None
     
     def __post_init__(self):
         """Default config if not provided."""
@@ -936,6 +941,7 @@ class ReviewWorkflow:
                     product_name=input.product_name,
                     post_id=input.post_id,
                     attempt=attempts,
+                    related_links=input.related_links,
                 ),
                 start_to_close_timeout=timedelta(seconds=input.config.activity_timeout_long_sec),
                 retry_policy=RetryPolicy(maximum_attempts=input.config.activity_max_attempts),
@@ -974,6 +980,7 @@ class ReviewWorkflow:
             source_slot=source,
             out_slot=out,
             product_url=input.product_url,
+            related_links=input.related_links,
             **steer,
         )
 
@@ -1086,6 +1093,7 @@ class ReviewWorkflow:
                 kind=kind,
                 record_slot=source_slot if record else "",
                 product_url=input.product_url,
+                related_links=input.related_links,
             ),
             start_to_close_timeout=timedelta(seconds=input.config.activity_timeout_long_sec),
             retry_policy=RetryPolicy(maximum_attempts=input.config.activity_max_attempts),
@@ -1974,6 +1982,7 @@ class ReviewWorkflow:
                         evidence_slot=EVIDENCE_SLOT,
                         results_slot=results_slot,
                         product_url=self.input.product_url,
+                        related_links=self.input.related_links,
                     ),
                     start_to_close_timeout=timedelta(seconds=self.input.config.activity_timeout_medium_sec),
                     retry_policy=RetryPolicy(maximum_attempts=self.input.config.activity_max_attempts),

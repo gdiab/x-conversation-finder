@@ -41,7 +41,7 @@ from temporalio.converter import value_to_type
 
 from backend.budget import prompt_token_bound
 from backend.gate.brief import split_brief
-from backend.gate.product_link import PRODUCT_LINK_CHARS, strip_product_link, writer_max_chars
+from backend.gate.product_link import PRODUCT_LINK_CHARS, reply_link, strip_link, watch_links, writer_max_chars
 from backend.gate.written_check import (
     MAX_CHARS,
     MAX_PRODUCT_CLAIMS,
@@ -50,9 +50,9 @@ from backend.gate.written_check import (
     judge,
     prepare_check,
 )
-from backend.models import Evidence, Post, ReplyPlan
+from backend.models import Evidence, Post, RelatedLink, ReplyPlan
 from backend.models.written import DRAFT_MODE_WRITTEN, WrittenCheckResult
-from backend.planning import validate_reply_plan
+from backend.planning import chosen_related_link_url, validate_reply_plan
 from backend.ports.claim_checker import ClaimCheckerPort
 from backend.ports.reply_agent import ReplyAgentPort, WrittenDraftRequest
 from backend.workflows.review import REPLY_PLAN_MAX_ATTEMPTS, record_written_check, redraft_steer
@@ -80,6 +80,16 @@ class WatchSettings:
     # names the product is written and checked with room for the link, as a
     # live Review does.
     product_url: Optional[str] = None
+    # Issue #65: the watch's related links (None for a watch without them).
+    # With them, the plan picks one and a passing draft would end with it.
+    related_links: Optional[List[RelatedLink]] = None
+
+    def __post_init__(self) -> None:
+        # The settings file holds them as {"url", "about"} objects
+        if self.related_links is not None:
+            self.related_links = [
+                link if isinstance(link, RelatedLink) else RelatedLink(**link) for link in self.related_links
+            ]
 
 
 def settings_key(account: str, topic: str) -> str:
@@ -413,6 +423,9 @@ class PostRecord:
     model_calls: int = 0
     cost_usd: float = 0.0
     post_id: str = ""
+    # Issue #65: the link a passing draft that names the product ends with
+    # (the related link the plan picked, else the product URL)
+    link: Optional[str] = None
 
 
 # Failure kinds, read from the check's reasons (backend/gate/written_check.py)
@@ -502,6 +515,7 @@ async def plan_for(
     plans: Dict[str, Any],
     cap: Optional[SpendCap] = None,
     is_removed: Optional[Callable[[str], bool]] = None,
+    related_links: Optional[List[RelatedLink]] = None,
 ) -> Tuple[Optional[ReplyPlan], str]:
     """The reply plan to draft under, and where it came from.
 
@@ -512,11 +526,15 @@ async def plan_for(
     in code, one re-request with the errors), and the plan is cached; a plan
     invalid twice is cached as {"invalid": [errors]}, and the post is left
     out of every run that uses the cache.
+
+    With related links (issue #65) a stored plan, which has no pick, is not
+    used: the post is planned with the links, and cached under its own key.
     """
     evidence = review.evidence
-    if evidence.reply_plan is not None and not evidence.reply_plan_errors:
+    if not related_links and evidence.reply_plan is not None and not evidence.reply_plan_errors:
         return evidence.reply_plan, "stored"
-    cached = plans.get(review.workflow_id)
+    key = f"{review.workflow_id}:related_links" if related_links else review.workflow_id
+    cached = plans.get(key)
     if isinstance(cached, dict):
         if "invalid" in cached:
             return None, "invalid"
@@ -532,14 +550,16 @@ async def plan_for(
             idempotency_key=f"harness:{review.workflow_id}:plan:{attempt}",
             feedback=feedback,
             written=True,
+            related_links=related_links,
         )
-        errors = validate_reply_plan(plan, review.post.text)
+        errors = validate_reply_plan(plan, review.post.text, len(related_links or []))
         if not errors:
-            plans[review.workflow_id] = asdict(plan)
+            plan.related_link_url = chosen_related_link_url(plan, related_links)
+            plans[key] = asdict(plan)
             return plan, "planned"
         feedback = list(errors)
     # Cached too, so that every run with this cache covers the same posts
-    plans[review.workflow_id] = {"invalid": feedback or []}
+    plans[key] = {"invalid": feedback or []}
     return None, "invalid"
 
 
@@ -593,7 +613,9 @@ async def run_written_path(
                 product_aliases=aliases,
                 feature_terms=feature_terms,
                 steer=steer,
-                max_chars=writer_max_chars(MAX_CHARS, settings.product_url, plan.mention_product),
+                max_chars=writer_max_chars(
+                    MAX_CHARS, reply_link(plan, settings.product_url), plan.mention_product
+                ),
             ),
             idempotency_key=f"harness:{review.workflow_id}:{sample}:draft:{attempt}",
         )
@@ -604,7 +626,7 @@ async def run_written_path(
             ))
             continue
         # Issue #41: checked without a trailing product link, as live
-        text = strip_product_link(evidence.draft.text, settings.product_url)[0]
+        text = strip_link(evidence.draft.text, watch_links(settings.product_url, settings.related_links))[0]
         # and the next redraft sees the draft without it, as a live redraft does
         evidence.draft.text = text
         reused = text in checks
@@ -1082,7 +1104,7 @@ async def _run_card(
             return
     for sample in range(1, samples + 1):
         attempts: List[AttemptRecord] = []
-        source, mention = "", None
+        source, mention, link = "", None, None
         calls_before = len(cap.calls) if cap is not None else 0
 
         def record(outcome: str, error: str = "") -> None:
@@ -1090,16 +1112,17 @@ async def _run_card(
             records.append(PostRecord(
                 review.workflow_id, review.topic, sample, source, mention, outcome, attempts, error,
                 model_calls=len(new_calls), cost_usd=round(sum(c.cost_usd for c in new_calls), 6),
-                post_id=review.post.id,
+                post_id=review.post.id, link=link,
             ))
 
         try:
             _stop_if_removed(is_removed, review.post.id)
-            plan, source = await plan_for(review, agent, plans, cap, is_removed)
+            plan, source = await plan_for(review, agent, plans, cap, is_removed, settings.related_links)
             if plan is None:
                 record("plan_invalid")
                 return  # a plan that fails twice fails for every sample
             mention = plan.mention_product
+            link = reply_link(plan, settings.product_url)
             await run_written_path(
                 review, settings, plan, agent, checker,
                 max_attempts=attempt_limit, sample=sample, cap=cap, attempts=attempts,

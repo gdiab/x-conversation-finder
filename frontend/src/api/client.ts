@@ -67,6 +67,8 @@ export interface ReplyPlan {
   mention_product: boolean | null;
   mention_product_reason: string;
   model_used: string;
+  // issue #65: the related link the plan picked; absent or null for none
+  related_link_url?: string | null;
 }
 
 // Written drafts (issue #12; ADR-0006 amendment 2026-11-24): the model writes
@@ -250,6 +252,8 @@ export interface ReviewCard {
     draft_mode_note?: string | null;
     // issue #41: the watch's product URL (absent for a watch started without one)
     product_url?: string | null;
+    // issue #65: the watch's related links (absent or empty for a watch without them)
+    related_links?: RelatedLink[] | null;
     // The author's thread around the post. Absent on cards researched before
     // the step existed and on cards whose post had no thread read.
     author_thread?: AuthorThread | null;
@@ -288,6 +292,15 @@ export interface StartWatchRequest {
   // issue #41: the form's required "Product URL" (https). Code appends it to
   // drafts that name the product.
   product_url: string;
+  // issue #65: the form's optional related links. A draft that names the
+  // product ends with the one its reply plan picked instead of product_url.
+  related_links?: RelatedLink[];
+}
+
+// issue #65: a watch's related link: an https URL and a one-line note on what it covers
+export interface RelatedLink {
+  url: string;
+  about: string;
 }
 
 const API_BASE = '/api';

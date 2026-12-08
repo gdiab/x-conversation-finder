@@ -195,4 +195,7 @@ def draft_mode_card_fields(evidence: Any) -> Dict[str, Any]:
         "draft_mode": getattr(evidence, "draft_mode", None),
         "draft_mode_note": getattr(evidence, "draft_mode_note", None),
         "product_url": getattr(evidence, "product_url", None),  # issue #41
+        "related_links": [  # issue #65
+            {"url": link.url, "about": link.about} for link in getattr(evidence, "related_links", None) or []
+        ],
     }

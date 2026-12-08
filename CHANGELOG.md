@@ -5,6 +5,11 @@ All notable changes to `x-conversation-finder` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Related links (issue #65)**: a watch can list up to 8 related links, each with a one-line note. The reply plan picks the one that fits a post, and a draft that names the product ends with it instead of the Product URL (Start Watch form, API, `xcf --related-link`, MCP `related_links`).
+
 ## [0.1.0] - 2026-12-05
 
 First single-user, headless + UI release of `x-conversation-finder`.

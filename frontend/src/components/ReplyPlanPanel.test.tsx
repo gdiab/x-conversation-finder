@@ -33,6 +33,20 @@ describe('ReplyPlanPanel', () => {
     );
   });
 
+  it('shows the related link the plan picked with its note (issue #65)', () => {
+    const url = 'https://example.com/blog/onboarding';
+    renderPanel(makeEvidence({
+      reply_plan: makeReplyPlan({ related_link_url: url }),
+      related_links: [{ url, about: 'How onboarding works' }],
+    }));
+    expect(screen.getByText(/Link:/).parentElement).toHaveTextContent(`Link: ${url} — How onboarding works`);
+  });
+
+  it('shows no link line when the plan picked none', () => {
+    renderPanel(makeEvidence({ reply_plan: makeReplyPlan() }));
+    expect(screen.queryByText(/Link:/)).not.toBeInTheDocument();
+  });
+
   it.each([
     ['answer_question', 'Answer their question'],
     ['add_observation', 'React to their point'],

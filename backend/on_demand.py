@@ -37,7 +37,7 @@ from backend.budget import (
     reserve_x_budget,
 )
 from backend.config import get_settings
-from backend.models import Post
+from backend.models import Post, RelatedLink
 from backend.ports import XClientPort
 from backend.skipped_accounts import (
     X_QUERY_MAX_CHARS,
@@ -86,6 +86,7 @@ class ProductContext:
     product_url: str
     product_aliases: List[str] = field(default_factory=list)
     key_features: List[str] = field(default_factory=list)
+    related_links: List[RelatedLink] = field(default_factory=list)  # issue #65
 
 
 def parse_post_id(post_url_or_id: str) -> str:
@@ -123,6 +124,7 @@ def _build_review_input(post_id: str, context: ProductContext, settings) -> Revi
         product_aliases=list(context.product_aliases),
         key_features=list(context.key_features),
         product_url=context.product_url,
+        related_links=list(context.related_links) or None,
     )
 
 

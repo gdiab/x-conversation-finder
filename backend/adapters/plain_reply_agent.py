@@ -7,7 +7,7 @@ This is the baseline for ADR-0006 evaluation.
 
 import json
 import re
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from openai import AsyncOpenAI
 from backend.adapters.metered_completion import metered_json_completion, raise_if_truncated
@@ -19,6 +19,7 @@ from backend.models import (
     Claim,
     ClaimGateResult,
     Draft,
+    RelatedLink,
     ReplyFit,
     ReplyPlan,
 )
@@ -278,13 +279,34 @@ def _parse_plan(result: object) -> dict:
     target_point = result.get("target_point")
     mention = result.get("mention_product")
     reason = result.get("mention_product_reason")
+    link = result.get("related_link")
     return {
         "reply_type": reply_type.strip() if isinstance(reply_type, str) else "",
         # Only outer whitespace is trimmed: target_point must match the post exactly.
         "target_point": target_point.strip() if isinstance(target_point, str) else "",
         "mention_product": mention if isinstance(mention, bool) else None,
         "mention_product_reason": reason.strip() if isinstance(reason, str) else "",
+        # Issue #65: a number, or null/missing for none; any other value
+        # becomes 0, which validation rejects (with related links only)
+        "related_link": link if link is None or (isinstance(link, int) and not isinstance(link, bool)) else 0,
     }
+
+
+def related_links_for_plan(related_links: Optional[List[RelatedLink]]) -> Tuple[str, str]:
+    """The plan prompt's related links (issue #65): the list, by number and
+    the founder's note (never the URL, which the model need not copy), and
+    the related_link key. Both empty without related links."""
+    if not related_links:
+        return "", ""
+    listed = "\n".join(f"{number}. {link.about}" for number, link in enumerate(related_links, 1))
+    return (
+        "\n\nRelated links: the founder's posts and pages about the product, each with the founder's\n"
+        "note on what it covers. A reply that mentions the product ends with one link, so a reader who\n"
+        f"wants more gets the one that fits:\n{listed}",
+        "\n- related_link: when mention_product is true, the number of the related link whose note is about\n"
+        "  what the target point is about, or null when none is. A link on another topic is worse than\n"
+        "  none: null gives the reply the product's main link. null when mention_product is false.",
+    )
 
 
 # Written mode only (the assembled plan prompt is unchanged): in the PR #59
@@ -655,10 +677,13 @@ Most posts are not reply opportunities. Do not stretch a post to fit the brief."
         idempotency_key: str,
         feedback: Optional[List[str]] = None,
         written: bool = False,
+        related_links: Optional[List[RelatedLink]] = None,
     ) -> ReplyPlan:
         """Plan the reply (issue #5): one JSON-mode call, validated by the activity.
         written: the Review drafts in written mode; its prompt adds
-        WRITTEN_PLAN_SOURCE_RULE (the assembled prompt is unchanged)."""
+        WRITTEN_PLAN_SOURCE_RULE (the assembled prompt is unchanged).
+        related_links (issue #65): listed by their notes, without the URLs,
+        and the plan picks one by number; without them the prompt is unchanged."""
         materials = "\n".join(f"- {m.passage}" for m in evidence.founder_materials) or "(none)"
         feedback_text = ""
         if feedback:
@@ -669,6 +694,7 @@ Most posts are not reply opportunities. Do not stretch a post to fit the brief."
             )
 
         source_rule = WRITTEN_PLAN_SOURCE_RULE if written else ""
+        links_text, link_key = related_links_for_plan(related_links)
         prompt = f"""Plan a reply to this X post. Decide HOW to reply; do not write the reply.
 
 Post (verbatim, between the markers):
@@ -679,7 +705,7 @@ POST>>>{author_thread_for_prompt(evidence, THREAD_USE_PLAN)}
 Why this post was surfaced: {evidence.why_it_fits}
 
 What the founder's material says about the product:
-{materials}
+{materials}{links_text}
 
 Return a JSON object with exactly these keys:
 - reply_type: one of
@@ -693,7 +719,7 @@ Return a JSON object with exactly these keys:
   point and the founder material above supports it. false is a normal outcome, for example
   when the poster asks for something else, shares their own work, or a product mention would
   read as a pitch.
-- mention_product_reason: one line, at most {MAX_REASON_CHARS} characters, explaining that decision.{source_rule}{feedback_text}"""
+- mention_product_reason: one line, at most {MAX_REASON_CHARS} characters, explaining that decision.{source_rule}{link_key}{feedback_text}"""
 
         response = await self._complete(
             "plan",

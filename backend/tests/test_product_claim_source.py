@@ -136,7 +136,7 @@ class RecordingPlanAgent(FakeReplyAgent):
     def __init__(self):
         self.written_seen = []
 
-    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
+    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False, related_links=None):
         self.written_seen.append(written)
         return await super().plan(post, evidence, idempotency_key, feedback, written)
 

@@ -181,6 +181,21 @@ def _optional_str_list(args: Dict[str, Any], key: str) -> List[str]:
     return value
 
 
+def _optional_related_links(args: Dict[str, Any]) -> List[Dict[str, str]]:
+    """The related_links parameter (issue #65): a list of {url, about}
+    objects with string values; the API validates the values."""
+    value = args.get("related_links")
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(
+        isinstance(item, dict) and set(item) == {"url", "about"}
+        and all(isinstance(v, str) for v in item.values())
+        for item in value
+    ):
+        raise InvalidParamsError("Parameter 'related_links' must be a list of {url, about} string objects")
+    return [{"url": item["url"], "about": item["about"]} for item in value]
+
+
 def _empty_schema() -> Dict[str, Any]:
     return {
         "type": "object",
@@ -381,6 +396,22 @@ class McpServer:
                         "items": {"type": "string"},
                         "description": "Optional short key feature terms.",
                     },
+                    "related_links": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "url": {"type": "string", "description": "https:// URL."},
+                                "about": {"type": "string", "description": "One-line note on what it covers."},
+                            },
+                            "required": ["url", "about"],
+                            "additionalProperties": False,
+                        },
+                        "description": (
+                            "Optional related links (at most 8). A draft that names the product ends with "
+                            "the one whose note fits the post, instead of the product URL."
+                        ),
+                    },
                 },
                 "required": [
                     "account",
@@ -450,6 +481,22 @@ class McpServer:
                         "items": {"type": "string"},
                         "description": "Optional short key feature terms.",
                     },
+                    "related_links": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "url": {"type": "string", "description": "https:// URL."},
+                                "about": {"type": "string", "description": "One-line note on what it covers."},
+                            },
+                            "required": ["url", "about"],
+                            "additionalProperties": False,
+                        },
+                        "description": (
+                            "Optional related links (at most 8). A draft that names the product ends with "
+                            "the one whose note fits the post, instead of the product URL."
+                        ),
+                    },
                 },
                 "required": [
                     "post_url_or_id",
@@ -502,6 +549,22 @@ class McpServer:
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "Optional short key feature terms.",
+                    },
+                    "related_links": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "url": {"type": "string", "description": "https:// URL."},
+                                "about": {"type": "string", "description": "One-line note on what it covers."},
+                            },
+                            "required": ["url", "about"],
+                            "additionalProperties": False,
+                        },
+                        "description": (
+                            "Optional related links (at most 8). A draft that names the product ends with "
+                            "the one whose note fits the post, instead of the product URL."
+                        ),
                     },
                     "max_results": {
                         "type": "integer",
@@ -847,6 +910,7 @@ class McpServer:
             "product_aliases": _optional_str_list(args, "product_aliases"),
             "key_features": _optional_str_list(args, "key_features"),
             "product_url": _require_str(args, "product_url"),
+            "related_links": _optional_related_links(args),
         }
         return self._request_json("POST", "/api/watch/start", json_body=body).to_mcp_result()
 
@@ -866,6 +930,7 @@ class McpServer:
             "product_aliases": _optional_str_list(args, "product_aliases"),
             "key_features": _optional_str_list(args, "key_features"),
             "product_url": _require_str(args, "product_url"),
+            "related_links": _optional_related_links(args),
         }
         return self._request_json("POST", "/api/reviews/start", json_body=body).to_mcp_result()
 
@@ -879,6 +944,7 @@ class McpServer:
             "product_aliases": _optional_str_list(args, "product_aliases"),
             "key_features": _optional_str_list(args, "key_features"),
             "product_url": _require_str(args, "product_url"),
+            "related_links": _optional_related_links(args),
         }
         max_results = _optional_int(args, "max_results")
         if max_results is not None:

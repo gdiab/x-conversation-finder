@@ -7,14 +7,15 @@ from temporalio.exceptions import ApplicationError
 
 from backend.config import get_settings
 from backend.gate.brief import split_brief
-from backend.gate.product_link import strip_product_link, writer_max_chars
+from backend.gate.product_link import reply_link, strip_link, watch_links, writer_max_chars
 from backend.gate.written_check import MAX_CHARS, clean_feature_terms, clean_names
-from backend.models import Evidence, Post, ReplyPlan
+from backend.models import Evidence, Post, RelatedLink, ReplyPlan
 from backend.models.reply_plan import REPLY_TYPES
 from backend.models.summaries import DraftSummary, ResearchSummary
 from backend.models.written import DRAFT_MODE_WRITTEN
 from backend.planning import (
     NEEDS_WRITTEN_DRAFTS_RULE,
+    chosen_related_link_url,
     needs_written_drafts_skip_reason,
     plan_conformance_failures,
     resolve_draft_mode,
@@ -80,6 +81,9 @@ class DraftReplyInput:
     # with room for it, and the previous draft (with the link appended, or
     # a founder's edit ending with it) is shown to the drafter without it.
     product_url: Optional[str] = None
+    # Issue #65: the watch's related links. The plan's pick replaces the
+    # product URL; a previous draft ending with any of them is shown without it.
+    related_links: Optional[List[RelatedLink]] = None
 
 
 @dataclass
@@ -99,6 +103,8 @@ class PlanReplyInput:
     product_name: str = ""
     post_id: str = ""
     attempt: int = 0  # issue #23: stored as the evidence's reply_plan_attempts
+    # Issue #65: the watch's related links; the plan picks one (or none)
+    related_links: Optional[List[RelatedLink]] = None
 
 
 @dataclass
@@ -258,10 +264,13 @@ class ReplyActivities:
                 idempotency_key=input.idempotency_key,
                 feedback=input.feedback,
                 written=draft_mode == DRAFT_MODE_WRITTEN,
+                related_links=input.related_links,
             )
         activity.logger.info(f"Plan budget: {meter.summary()}")
         
-        errors = validate_reply_plan(plan, post.text)
+        errors = validate_reply_plan(plan, post.text, len(input.related_links or []))
+        # Issue #65: code, not the model, turns the pick into the link
+        plan.related_link_url = None if errors else chosen_related_link_url(plan, input.related_links)
         skip_rule = skip_reason = None
         if not errors:
             skip_reason = needs_written_drafts_skip_reason(
@@ -338,11 +347,14 @@ class ReplyActivities:
                 "A written draft needs the reply plan and the post", non_retryable=True
             )
         
-        # issue #41: with the watch's product URL, a reply the plan says
-        # names the product gets the link from code after its check, so the
-        # drafter is given the length X leaves after it
+        # issue #41: with the watch's product URL (or the related link the
+        # plan picked, issue #65), a reply the plan says names the product
+        # gets the link from code after its check, so the drafter is given
+        # the length X leaves after it
         max_chars = writer_max_chars(
-            MAX_CHARS, input.product_url, input.plan.mention_product if input.plan else None
+            MAX_CHARS,
+            reply_link(input.plan, input.product_url),
+            input.plan.mention_product if input.plan else None,
         )
         # Budget (issue #8): metered per paid call of this attempt; see research_post.
         with meter_inference() as meter:
@@ -402,10 +414,13 @@ class ReplyActivities:
         what = "not drafting"
         evidence = review_docs.load_doc(workflow_id, input.post_id, input.source_slot, Evidence, what)
         written = evidence.draft_mode == DRAFT_MODE_WRITTEN
-        if evidence.draft is not None and input.product_url:
+        if evidence.draft is not None:
             # issue #41: the drafter rewrites the sentences; code adds the
-            # link again after the check (the founder's edit may end with it)
-            evidence.draft.text = strip_product_link(evidence.draft.text, input.product_url)[0]
+            # link again after the check (the founder's edit may end with it,
+            # or with another of the watch's links, issue #65)
+            evidence.draft.text = strip_link(
+                evidence.draft.text, watch_links(input.product_url, input.related_links)
+            )[0]
         steer = None
         if input.steer_slot:
             steer = review_docs.load_doc(workflow_id, input.post_id, input.steer_slot, str, what)
@@ -426,9 +441,12 @@ class ReplyActivities:
             product_aliases=input.product_aliases,
             key_features=input.key_features,
             product_url=input.product_url,
+            related_links=input.related_links,
         ))
-        # issue #41: the card names the watch's product URL
+        # issue #41: the card names the watch's product URL (and, issue #65,
+        # its related links), so the edit box counts any of them as X does
         drafted.product_url = input.product_url
+        drafted.related_links = input.related_links
         review_docs.save_doc(workflow_id, input.post_id, input.out_slot, drafted)
         # The claim gate reads this copy, not out_slot (which it rewrites), so a
         # retried gate activity gates the same draft

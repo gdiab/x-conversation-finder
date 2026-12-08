@@ -13,6 +13,7 @@ from .evidence import (
 )
 from .post import Post, Author
 from .review import ReviewCard, SentenceGateResult
+from .related_link import RelatedLink
 from .reply_plan import ReplyPlan, REPLY_TYPES
 from .written import (
     BriefSentence,
@@ -37,6 +38,7 @@ __all__ = [
     "AuthorThread",
     "ThreadPost",
     "Post",
+    "RelatedLink",
     "Author",
     "ReviewCard",
     "SentenceGateResult",

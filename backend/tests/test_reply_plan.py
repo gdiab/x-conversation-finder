@@ -254,7 +254,7 @@ class ScriptedPlanAgent(FakeReplyAgent):
         self.reply_plan = reply_plan
         self.feedback_seen = []
 
-    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
+    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False, related_links=None):
         self.feedback_seen.append(feedback)
         return self.reply_plan
 

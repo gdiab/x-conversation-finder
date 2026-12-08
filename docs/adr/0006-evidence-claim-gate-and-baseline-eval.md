@@ -235,6 +235,23 @@ The 2026-11-21 amendment deferred two options to allow more than verbatim quotes
 
 **Not changed.** The claim gate's and the written check's rules, the steer and skip reasons (a length failure is one more failure row), and the removal rules: a written draft's text, the link with it, is redacted on removal; an unedited assembled draft keeps its text and link.
 
+## Amendment 2026-12-08: Related links chosen per reply (issue #65)
+
+**Context.** A reply that names the product ends with the Product URL (issue #41). For many posts a better link exists: a post or write-up about the exact problem the post raises. In a live conversation, the founder's reply ("we have been building <product>") followed by a teammate's reply quoting such a post worked well. The founder wants both in one reply: their sentence, ending with the fitting post, which X shows as a quoted post.
+
+**Decision (George, 2026-12-08).**
+
+1. **Watch setting.** A watch can list up to 8 related links, each an https URL (the Product URL's rules, different from it and from each other) and a one-line note of at most 200 characters on what it covers. They are optional and stored on the TopicWatch input with the other founder settings, carried through Continue-As-New, and passed to each Review. A watch without them behaves as before.
+2. **The plan picks one.** When a watch has related links, the reply plan prompt lists them by number and note (never the URL), and the plan returns `related_link`: the number of the link whose note is about what the target point is about, or null. Code validates it (null or a listed number; otherwise the plan is re-requested with the reason, like any invalid plan field) and, for a valid plan that says to mention the product, stores the URL on the plan (`ReplyPlan.related_link_url`). The pick is made inside the existing `plan_reply` activity.
+3. **Code appends the picked link instead of the Product URL**, with every rule of the #41 amendment: after the check passes, only on a draft that names the product, one link, 23 characters, 256 for the sentences, never seen by the checks. With no pick, the Product URL. A draft whose plan says not to mention the product gets no link, whatever the pick.
+4. **Edits.** The check of an edit takes off a trailing link that is exactly any of the watch's links (the Product URL or a related link; the longest that matches) and checks the rest under the #41 budget. The card lists the watch's links (`evidence.related_links`), so the edit box counts any of them as the check does, and the plan panel names the picked link and its note.
+5. **Not a claim source.** The notes are founder settings shown to the planner only. They are not part of the brief and never support a product claim. The written check reads the picked URL from the stored plan only to append it after the check; its checker request is unchanged.
+6. **The affiliation sentence needs no code.** The written drafter may already write "we" for the product; a brief sentence such as "We build <product>." supports "we have been building <product>".
+
+**Temporal.** The new fields (`TopicWatchInput.related_links`, `ReviewInput.related_links`, the activity inputs, `ReplyPlan.related_link` and `related_link_url`, `Evidence.related_links`) are optional with `None` defaults, so running workflows and recorded histories decode and replay. No workflow command is added, removed or reordered, so no `workflow.patched()` marker is needed. Text-free histories recorded on main c9a6d50 with a Product URL (a TopicWatch in flight, a written Review edited, nudged and approved, an assembled Review at its card) replay in tests.
+
+**Existing watches.** A running watch keeps its input. To give it related links, stop it and start it again with the same settings plus the links, carrying over its `since_id` and seen post ids (as after issue #41).
+
 ## Amendment 2026-11-26: Brief suggestions from the product page (issue #42)
 
 **Context.** The brief is the only source of facts a draft may state about the product. A founder can leave out facts that would make good replies; a manual comparison of one product's README with its brief (2026-11-26) found several.

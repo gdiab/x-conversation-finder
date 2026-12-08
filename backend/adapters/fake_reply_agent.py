@@ -14,6 +14,7 @@ from backend.models import (
     Claim,
     ClaimGateResult,
     Draft,
+    RelatedLink,
     ReplyFit,
     ReplyPlan,
 )
@@ -115,6 +116,7 @@ class FakeReplyAgent(ReplyAgentPort):
         idempotency_key: str,
         feedback: Optional[List[str]] = None,
         written: bool = False,
+        related_links: Optional[List[RelatedLink]] = None,
     ) -> ReplyPlan:
         """
         Plan deterministically (issue #5).
@@ -123,6 +125,7 @@ class FakeReplyAgent(ReplyAgentPort):
         question sentence; otherwise add_observation, targeting the first
         sentence. The fake always mentions the product, so existing fake
         drafts keep their claim; tests subclass this to plan otherwise.
+        With related links (issue #65) it picks the first.
         """
         spans = question_spans(post.text)
         if spans:
@@ -139,6 +142,7 @@ class FakeReplyAgent(ReplyAgentPort):
             target_point=target_point,
             mention_product=True,
             mention_product_reason="Fake planner: the founder material covers this topic.",
+            related_link=1 if related_links else None,
             model_used="fake-model",
             input_tokens=(len(post.text) + 400) // 4,
             output_tokens=40,
