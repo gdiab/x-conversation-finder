@@ -16,6 +16,7 @@ from backend.models.written import DRAFT_MODE_WRITTEN
 from backend.planning import (
     NEEDS_WRITTEN_DRAFTS_RULE,
     chosen_related_link_url,
+    related_link_about,
     needs_written_drafts_skip_reason,
     plan_conformance_failures,
     resolve_draft_mode,
@@ -374,6 +375,7 @@ class ReplyActivities:
                         feature_terms=clean_feature_terms(input.key_features),
                         steer=input.steer,
                         max_chars=max_chars,
+                        link_about=related_link_about(input.plan, input.related_links),
                     ),
                     idempotency_key=input.idempotency_key,
                 )

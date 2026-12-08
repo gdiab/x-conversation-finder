@@ -301,11 +301,14 @@ def related_links_for_plan(related_links: Optional[List[RelatedLink]]) -> Tuple[
     listed = "\n".join(f"{number}. {link.about}" for number, link in enumerate(related_links, 1))
     return (
         "\n\nRelated links: the founder's posts and pages about the product, each with the founder's\n"
-        "note on what it covers. A reply that mentions the product ends with one link, so a reader who\n"
-        f"wants more gets the one that fits:\n{listed}",
-        "\n- related_link: when mention_product is true, the number of the related link whose note is about\n"
-        "  what the target point is about, or null when none is. A link on another topic is worse than\n"
-        "  none: null gives the reply the product's main link. null when mention_product is false.",
+        "note on what it covers. They are not founder material: they never decide mention_product.\n"
+        f"{listed}",
+        "\n- related_link: decide it after mention_product, which you decide from the founder material\n"
+        "  alone, as if there were no related links. When mention_product is true, the number of the\n"
+        "  related link whose note is about the same specific problem or question as the target point;\n"
+        "  otherwise null. Most replies get null: a link about the product in general, or about a\n"
+        "  different problem, is worse than none, and null gives the reply the product's main link.\n"
+        "  null when mention_product is false.",
     )
 
 
@@ -422,6 +425,18 @@ def product_link_note(max_chars: int) -> str:
     )
 
 
+def related_link_note(about: str, name: str) -> str:
+    """Issue #65: the reply ends with the related link the plan picked; the
+    drafter is told what it covers, so the product sentence leads into it.
+    What the sentence says still comes only from the brief."""
+    if not about:
+        return ""
+    return (
+        f"\n  The link is the founder's related post, about: \"{about}\". Write the sentence about {name}"
+        "\n  on what that post covers, with the brief sentences that say it, so the reply leads into the link."
+    )
+
+
 def build_written_draft_prompt(request: WrittenDraftRequest) -> str:
     """The written drafter's prompt: the post, the plan and the numbered brief."""
     name = request.product_name
@@ -434,7 +449,7 @@ def build_written_draft_prompt(request: WrittenDraftRequest) -> str:
         terms = "; or use any of these key features: " + ", ".join(request.feature_terms)
 
     product_rule = written_product_rule(name, request.plan.mention_product)
-    link_note = product_link_note(request.max_chars)
+    link_note = product_link_note(request.max_chars) + related_link_note(request.link_about, name)
 
     previous = ""
     failures = ""

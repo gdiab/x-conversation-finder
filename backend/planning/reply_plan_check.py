@@ -185,6 +185,13 @@ def validate_reply_plan(plan: ReplyPlan, post_text: str, related_link_count: int
     return errors
 
 
+def related_link_about(plan: Optional[ReplyPlan], related_links: Optional[List[RelatedLink]]) -> str:
+    """The founder's note on the related link the plan picked (issue #65),
+    for the written drafter; "" without a pick."""
+    url = plan.related_link_url if plan is not None and plan.mention_product is True else None
+    return next((link.about for link in related_links or [] if url and link.url == url), "")
+
+
 def chosen_related_link_url(plan: ReplyPlan, related_links: Optional[List[RelatedLink]]) -> Optional[str]:
     """The URL of the related link a valid plan picked (issue #65), or None:
     None also when the plan says not to mention the product, since only a

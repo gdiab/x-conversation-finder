@@ -52,7 +52,7 @@ from backend.gate.written_check import (
 )
 from backend.models import Evidence, Post, RelatedLink, ReplyPlan
 from backend.models.written import DRAFT_MODE_WRITTEN, WrittenCheckResult
-from backend.planning import chosen_related_link_url, validate_reply_plan
+from backend.planning import chosen_related_link_url, related_link_about, validate_reply_plan
 from backend.ports.claim_checker import ClaimCheckerPort
 from backend.ports.reply_agent import ReplyAgentPort, WrittenDraftRequest
 from backend.workflows.review import REPLY_PLAN_MAX_ATTEMPTS, record_written_check, redraft_steer
@@ -616,6 +616,7 @@ async def run_written_path(
                 max_chars=writer_max_chars(
                     MAX_CHARS, reply_link(plan, settings.product_url), plan.mention_product
                 ),
+                link_about=related_link_about(plan, settings.related_links),
             ),
             idempotency_key=f"harness:{review.workflow_id}:{sample}:draft:{attempt}",
         )

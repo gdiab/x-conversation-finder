@@ -38,6 +38,10 @@ class WrittenDraftRequest:
     # append the watch's product URL (the plan says to mention the product):
     # X counts the link as 23 characters, plus the space before it.
     max_chars: int = 280
+    # issue #65: the founder's note on the related link the plan picked, which
+    # the reply will end with; the product sentence is written toward it.
+    # Empty without a pick. Never a claim source: the check reads the brief.
+    link_about: str = ""
 
 
 class ReplyAgentPort(ABC):

@@ -24,7 +24,7 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer
 
 from backend import api
-from backend.adapters.plain_reply_agent import _parse_plan, related_links_for_plan
+from backend.adapters.plain_reply_agent import _parse_plan, related_link_note, related_links_for_plan
 from backend.gate.product_link import (
     MAX_RELATED_LINKS,
     linked_max_chars,
@@ -34,7 +34,7 @@ from backend.gate.product_link import (
     watch_links,
 )
 from backend.models import RelatedLink, ReplyPlan
-from backend.planning import chosen_related_link_url, validate_reply_plan
+from backend.planning import chosen_related_link_url, related_link_about, validate_reply_plan
 from backend.tests.review_waits import query_card, wait_for_card_ready
 from backend.tests.test_product_url import LONG_QUESTION, URL, _approve, _start, mention_plan
 from backend.tests.test_written_workflow import CLAIM, FAKE_DRAFT, OPENER, PRODUCT, WritingAgent, _worker
@@ -175,6 +175,19 @@ def test_code_turns_the_pick_into_the_url_only_for_a_plan_that_names_the_product
     assert chosen_related_link_url(picked(1), None) is None
 
 
+def test_the_drafter_gets_the_picked_links_note_only():
+    plan = picked(2)
+    plan.related_link_url = SETUP.url
+    assert related_link_about(plan, LINKS) == SETUP.about
+    assert related_link_about(picked(None), LINKS) == ""
+    plan.mention_product = False
+    assert related_link_about(plan, LINKS) == ""
+    assert related_link_about(None, LINKS) == ""
+    note = related_link_note(SETUP.about, PRODUCT)
+    assert f'about: "{SETUP.about}"' in note and "https://" not in note
+    assert related_link_note("", PRODUCT) == ""
+
+
 def test_the_plan_prompt_lists_the_notes_without_the_urls():
     links_text, key = related_links_for_plan(LINKS)
     assert f"1. {POLLING.about}" in links_text and f"2. {SETUP.about}" in links_text
@@ -210,8 +223,10 @@ async def test_a_written_draft_ends_with_the_related_link_its_plan_picked(make_r
             assert evidence["reply_plan"]["related_link_url"] == POLLING.url
             # The card lists the watch's links, so the edit box counts any of them
             assert evidence["related_links"] == [{"url": l.url, "about": l.about} for l in LINKS]
-            # The writer got the link's room and never the link
+            # The writer got the link's room and what it covers, never the link
             assert agent.requests[0].max_chars == 256
+            assert agent.requests[0].link_about == POLLING.about
+            assert POLLING.about in agent.prompts[0]
             assert POLLING.url not in agent.prompts[0]
             history = await _approve(handle, evidence["draft"]["text"])
             await Replayer(workflows=[ReviewWorkflow]).replay_workflow(history)
@@ -226,6 +241,7 @@ async def test_without_a_pick_the_draft_ends_with_the_product_url(make_review_in
             card = await wait_for_card_ready(handle)
             assert card["evidence"]["draft"]["text"] == f"{FAKE_DRAFT} {URL}"
             assert card["evidence"]["reply_plan"]["related_link_url"] is None
+            assert agent.requests[0].link_about == ""
 
 
 @pytest.mark.asyncio
