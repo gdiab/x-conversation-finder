@@ -56,6 +56,14 @@ def _encode_id(value: str) -> str:
     return quote(value, safe="")
 
 
+def _add_related_link_arg(parser: argparse.ArgumentParser) -> None:
+    """--related-link for the commands that start Reviews (issue #65)."""
+    parser.add_argument(
+        "--related-link", action="append", default=[], metavar="URL NOTE",
+        help="Related link: an https:// URL, a space, and a one-line note on what it covers (repeatable)",
+    )
+
+
 def _related_links_arg(values: List[str]) -> List[Dict[str, str]]:
     """--related-link values ("<url> <note>", issue #65) as the API's
     related_links; the API validates them. A URL has no spaces, so the first
@@ -637,10 +645,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_w_start.add_argument("--brief-file", default=None, help="Path to a file containing the product brief")
     p_w_start.add_argument("--alias", action="append", default=[], help="Product alias (repeatable)")
     p_w_start.add_argument("--key-feature", action="append", default=[], help="Key feature term (repeatable)")
-    p_w_start.add_argument(
-        "--related-link", action="append", default=[], metavar="URL NOTE",
-        help="Related link: an https:// URL, a space, and a one-line note on what it covers (repeatable)",
-    )
+    _add_related_link_arg(p_w_start)
     p_w_start.set_defaults(handler=_cmd_watch_start)
 
     p_w_stop = watch_sub.add_parser("stop", help="Stop a running watch", parents=[common])
@@ -680,10 +685,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_r_start.add_argument("--brief-file", default=None, help="Path to a file containing the product brief")
     p_r_start.add_argument("--alias", action="append", default=[], help="Product alias (repeatable)")
     p_r_start.add_argument("--key-feature", action="append", default=[], help="Key feature term (repeatable)")
-    p_r_start.add_argument(
-        "--related-link", action="append", default=[], metavar="URL NOTE",
-        help="Related link: an https:// URL, a space, and a one-line note on what it covers (repeatable)",
-    )
+    _add_related_link_arg(p_r_start)
     p_r_start.set_defaults(handler=_cmd_reviews_start)
 
     p_r_edit = rev_sub.add_parser("edit", help="Edit a review's draft and run the claim gate", parents=[common])
@@ -749,10 +751,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_s_once.add_argument("--brief-file", default=None, help="Path to a file containing the product brief")
     p_s_once.add_argument("--alias", action="append", default=[], help="Product alias (repeatable)")
     p_s_once.add_argument("--key-feature", action="append", default=[], help="Key feature term (repeatable)")
-    p_s_once.add_argument(
-        "--related-link", action="append", default=[], metavar="URL NOTE",
-        help="Related link: an https:// URL, a space, and a one-line note on what it covers (repeatable)",
-    )
+    _add_related_link_arg(p_s_once)
     p_s_once.add_argument("--max-results", type=int, default=None, help="Maximum posts to fetch (1-100)")
     p_s_once.set_defaults(handler=_cmd_search_once)
 

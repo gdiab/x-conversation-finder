@@ -16,11 +16,6 @@ const REPLY_TYPE_LABELS: Record<string, string> = {
   share_experience: 'Share our experience',
 };
 
-/** The founder's note on one of the watch's related links, or '' (issue #65). */
-function relatedLinkNote(evidence: ReviewCardType['evidence'], url: string): string {
-  return evidence.related_links?.find((link) => link.url === url)?.about ?? '';
-}
-
 interface ReplyPlanPanelProps {
   evidence: ReviewCardType['evidence'];
   // True when the current draft text is a founder edit. The edit gate state
@@ -58,13 +53,10 @@ export function ReplyPlanPanel({ evidence, edited }: ReplyPlanPanelProps) {
             <span className="app-muted"> — {plan.mention_product_reason}</span>
           )}
         </div>
-        {plan.related_link_url && (
+        {plan.related_link && (
           <div style={{ marginTop: 'var(--op-space-1)' }}>
-            <strong>Link:</strong>{' '}
-            {plan.related_link_url}
-            {relatedLinkNote(evidence, plan.related_link_url) && (
-              <span className="app-muted"> — {relatedLinkNote(evidence, plan.related_link_url)}</span>
-            )}
+            <strong>Link:</strong> {plan.related_link.url}
+            <span className="app-muted"> — {plan.related_link.about}</span>
           </div>
         )}
         {plan.mention_product === false && !rejected && edited && evidence.draft && (

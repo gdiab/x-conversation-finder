@@ -24,6 +24,7 @@ from backend.models import (
     ReplyPlan,
 )
 from backend.config.confidence import POST_KINDS
+from backend.models.related_link import pick_related_link
 from backend.models.reply_plan import REPLY_TYPE_DESCRIPTIONS
 from backend.planning import MAX_REASON_CHARS
 from backend.ports import ReplyAgentPort
@@ -267,7 +268,7 @@ def format_plan_for_prompt(plan: ReplyPlan, with_reason: bool = True) -> str:
     )
 
 
-def _parse_plan(result: object) -> dict:
+def _parse_plan(result: object, related_links: Optional[List[RelatedLink]] = None) -> dict:
     """Read the model's plan JSON without coercion; validation judges the values.
 
     Missing or wrongly typed values become "" or None so that validation
@@ -279,16 +280,14 @@ def _parse_plan(result: object) -> dict:
     target_point = result.get("target_point")
     mention = result.get("mention_product")
     reason = result.get("mention_product_reason")
-    link = result.get("related_link")
     return {
         "reply_type": reply_type.strip() if isinstance(reply_type, str) else "",
         # Only outer whitespace is trimmed: target_point must match the post exactly.
         "target_point": target_point.strip() if isinstance(target_point, str) else "",
         "mention_product": mention if isinstance(mention, bool) else None,
         "mention_product_reason": reason.strip() if isinstance(reason, str) else "",
-        # Issue #65: a number, or null/missing for none; any other value
-        # becomes 0, which validation rejects (with related links only)
-        "related_link": link if link is None or (isinstance(link, int) and not isinstance(link, bool)) else 0,
+        # Issue #65: the picked link, read from its number once, here
+        "related_link": pick_related_link(result.get("related_link"), mention, related_links),
     }
 
 
@@ -449,7 +448,8 @@ def build_written_draft_prompt(request: WrittenDraftRequest) -> str:
         terms = "; or use any of these key features: " + ", ".join(request.feature_terms)
 
     product_rule = written_product_rule(name, request.plan.mention_product)
-    link_note = product_link_note(request.max_chars) + related_link_note(request.link_about, name)
+    picked = request.plan.related_link
+    link_note = product_link_note(request.max_chars) + related_link_note(picked.about if picked else "", name)
 
     previous = ""
     failures = ""
@@ -698,7 +698,8 @@ Most posts are not reply opportunities. Do not stretch a post to fit the brief."
         written: the Review drafts in written mode; its prompt adds
         WRITTEN_PLAN_SOURCE_RULE (the assembled prompt is unchanged).
         related_links (issue #65): listed by their notes, without the URLs,
-        and the plan picks one by number; without them the prompt is unchanged."""
+        and the plan picks one by number, read back by pick_related_link;
+        without them the prompt is unchanged."""
         materials = "\n".join(f"- {m.passage}" for m in evidence.founder_materials) or "(none)"
         feedback_text = ""
         if feedback:
@@ -752,7 +753,7 @@ Return a JSON object with exactly these keys:
             result = json.loads(response.choices[0].message.content)
         except (TypeError, ValueError):
             result = {}
-        fields = _parse_plan(result)
+        fields = _parse_plan(result, related_links)
 
         usage = response.usage
         return ReplyPlan(

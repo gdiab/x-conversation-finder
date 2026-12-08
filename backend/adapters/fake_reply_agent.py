@@ -142,7 +142,7 @@ class FakeReplyAgent(ReplyAgentPort):
             target_point=target_point,
             mention_product=True,
             mention_product_reason="Fake planner: the founder material covers this topic.",
-            related_link=1 if related_links else None,
+            related_link=related_links[0] if related_links else None,
             model_used="fake-model",
             input_tokens=(len(post.text) + 400) // 4,
             output_tokens=40,

@@ -34,7 +34,8 @@ from backend.gate.product_link import (
     watch_links,
 )
 from backend.models import RelatedLink, ReplyPlan
-from backend.planning import chosen_related_link_url, related_link_about, validate_reply_plan
+from backend.models.related_link import pick_related_link
+from backend.planning import validate_reply_plan
 from backend.tests.review_waits import query_card, wait_for_card_ready
 from backend.tests.test_product_url import LONG_QUESTION, URL, _approve, _start, mention_plan
 from backend.tests.test_written_workflow import CLAIM, FAKE_DRAFT, OPENER, PRODUCT, WritingAgent, _worker
@@ -47,9 +48,9 @@ SETUP = RelatedLink(url="https://example.com/blog/acme-setup", about="How to set
 LINKS = [POLLING, SETUP]
 
 
-def picked(number, mention: bool = True) -> ReplyPlan:
-    plan = mention_plan(mention)
-    plan.related_link = number
+def picked(link) -> ReplyPlan:
+    plan = mention_plan()
+    plan.related_link = link
     return plan
 
 
@@ -144,45 +145,32 @@ def test_a_trailing_link_is_any_of_the_watch_links_and_the_longest_match_wins():
 
 
 def test_the_reply_link_is_the_plans_pick_else_the_product_url():
-    plan = picked(1)
-    assert reply_link(plan, URL) == URL  # no URL until code sets it
-    plan.related_link_url = POLLING.url
-    assert reply_link(plan, URL) == POLLING.url
-    assert reply_link(plan, None) == POLLING.url
-    plan.mention_product = False
-    assert reply_link(plan, URL) == URL
+    assert reply_link(picked(POLLING), URL) == POLLING.url
+    assert reply_link(picked(POLLING), None) == POLLING.url
+    assert reply_link(picked(None), URL) == URL
     assert reply_link(None, URL) == URL
 
 
 # ---------- the plan picks one ----------
 
 
-def test_the_plans_pick_is_a_listed_number_or_none():
+@pytest.mark.parametrize("choice,mention,link", [
+    (1, True, POLLING), (2, True, SETUP),
+    # Anything but a listed number is no pick, and so is a plan that does not mention the product
+    (None, True, None), (0, True, None), (3, True, None), (-1, True, None), (True, True, None),
+    ("2", True, None), (1.0, True, None), (2, False, None), (2, None, None),
+])
+def test_the_models_number_is_read_once_into_the_picked_link(choice, mention, link):
+    assert pick_related_link(choice, mention, LINKS) == link
+    assert pick_related_link(choice, mention, None) is None
+
+
+def test_a_pick_never_makes_a_plan_invalid():
     post = "How do you folks handle eventual consistency?"
-    assert validate_reply_plan(picked(None), post, 2) == []
-    assert validate_reply_plan(picked(2), post, 2) == []
-    for bad in (0, 3, -1, True):
-        assert validate_reply_plan(picked(bad), post, 2) == ["related_link must be a number from 1 to 2, or null"]
-    # Without related links the key is not asked for, and a value is ignored
-    assert validate_reply_plan(picked(5), post, 0) == []
-
-
-def test_code_turns_the_pick_into_the_url_only_for_a_plan_that_names_the_product():
-    assert chosen_related_link_url(picked(2), LINKS) == SETUP.url
-    assert chosen_related_link_url(picked(None), LINKS) is None
-    assert chosen_related_link_url(picked(2, mention=False), LINKS) is None
-    assert chosen_related_link_url(picked(3), LINKS) is None
-    assert chosen_related_link_url(picked(1), None) is None
+    assert validate_reply_plan(picked(SETUP), post) == []
 
 
 def test_the_drafter_gets_the_picked_links_note_only():
-    plan = picked(2)
-    plan.related_link_url = SETUP.url
-    assert related_link_about(plan, LINKS) == SETUP.about
-    assert related_link_about(picked(None), LINKS) == ""
-    plan.mention_product = False
-    assert related_link_about(plan, LINKS) == ""
-    assert related_link_about(None, LINKS) == ""
     note = related_link_note(SETUP.about, PRODUCT)
     assert f'about: "{SETUP.about}"' in note and "https://" not in note
     assert related_link_note("", PRODUCT) == ""
@@ -197,13 +185,13 @@ def test_the_plan_prompt_lists_the_notes_without_the_urls():
     assert related_links_for_plan([]) == ("", "")
 
 
-@pytest.mark.parametrize("value,parsed", [(2, 2), (None, None), ("2", 0), (True, 0), (1.5, 0)])
-def test_the_plan_parser_keeps_a_number_and_marks_anything_else_invalid(value, parsed):
+def test_the_plan_parser_reads_the_pick_from_the_number():
     result = {"reply_type": "add_observation", "target_point": "x", "mention_product": True,
-              "mention_product_reason": "r", "related_link": value}
-    assert _parse_plan(result)["related_link"] == parsed
-    del result["related_link"]
+              "mention_product_reason": "r", "related_link": 2}
+    assert _parse_plan(result, LINKS)["related_link"] == SETUP
     assert _parse_plan(result)["related_link"] is None
+    del result["related_link"]
+    assert _parse_plan(result, LINKS)["related_link"] is None
 
 
 # ---------- written drafts ----------
@@ -211,7 +199,7 @@ def test_the_plan_parser_keeps_a_number_and_marks_anything_else_invalid(value, p
 
 @pytest.mark.asyncio
 async def test_a_written_draft_ends_with_the_related_link_its_plan_picked(make_review_input):
-    agent = LinkAgent(plans=[picked(1)])
+    agent = LinkAgent(plans=[picked(POLLING)])
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with _worker(env, agent=agent):
             handle = await _start(env, make_review_input, "65_written", product_url=URL, related_links=LINKS)
@@ -220,12 +208,11 @@ async def test_a_written_draft_ends_with_the_related_link_its_plan_picked(make_r
             assert evidence["draft"]["text"] == f"{FAKE_DRAFT} {POLLING.url}"
             assert URL not in evidence["draft"]["text"]
             assert agent.plan_links == [LINKS]
-            assert evidence["reply_plan"]["related_link_url"] == POLLING.url
+            assert evidence["reply_plan"]["related_link"] == {"url": POLLING.url, "about": POLLING.about}
             # The card lists the watch's links, so the edit box counts any of them
             assert evidence["related_links"] == [{"url": l.url, "about": l.about} for l in LINKS]
             # The writer got the link's room and what it covers, never the link
             assert agent.requests[0].max_chars == 256
-            assert agent.requests[0].link_about == POLLING.about
             assert POLLING.about in agent.prompts[0]
             assert POLLING.url not in agent.prompts[0]
             history = await _approve(handle, evidence["draft"]["text"])
@@ -240,36 +227,13 @@ async def test_without_a_pick_the_draft_ends_with_the_product_url(make_review_in
             handle = await _start(env, make_review_input, "65_no_pick", product_url=URL, related_links=LINKS)
             card = await wait_for_card_ready(handle)
             assert card["evidence"]["draft"]["text"] == f"{FAKE_DRAFT} {URL}"
-            assert card["evidence"]["reply_plan"]["related_link_url"] is None
-            assert agent.requests[0].link_about == ""
-
-
-@pytest.mark.asyncio
-async def test_an_invalid_pick_is_replanned_with_the_reason(make_review_input):
-    agent = LinkAgent(plans=[picked(7), picked(2)])
-    async with await WorkflowEnvironment.start_time_skipping() as env:
-        async with _worker(env, agent=agent):
-            handle = await _start(env, make_review_input, "65_replan", product_url=URL, related_links=LINKS)
-            card = await wait_for_card_ready(handle)
-            assert card["evidence"]["draft"]["text"] == f"{FAKE_DRAFT} {SETUP.url}"
-            assert len(agent.plan_links) == 2
-
-
-@pytest.mark.asyncio
-async def test_a_draft_that_does_not_name_the_product_gets_no_link_even_with_a_pick(make_review_input):
-    text = "Good question about distributed clusters. What are you using today?"
-    agent = LinkAgent(texts=[text], plans=[picked(1, mention=False)])
-    async with await WorkflowEnvironment.start_time_skipping() as env:
-        async with _worker(env, agent=agent):
-            handle = await _start(env, make_review_input, "65_no_mention", product_url=URL, related_links=LINKS)
-            card = await wait_for_card_ready(handle)
-            assert card["evidence"]["draft"]["text"] == text
-            assert card["evidence"]["reply_plan"]["related_link_url"] is None
+            assert card["evidence"]["reply_plan"]["related_link"] is None
+            assert all(link.about not in agent.prompts[0] for link in LINKS)
 
 
 @pytest.mark.asyncio
 async def test_an_edit_ending_with_any_watch_link_is_checked_without_it(make_review_input):
-    agent = LinkAgent(plans=[picked(1)])
+    agent = LinkAgent(plans=[picked(POLLING)])
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with _worker(env, agent=agent):
             handle = await _start(env, make_review_input, "65_edit", product_url=URL, related_links=LINKS)
@@ -293,7 +257,7 @@ async def test_an_edit_ending_with_any_watch_link_is_checked_without_it(make_rev
 
 @pytest.mark.asyncio
 async def test_a_nudged_redraft_gets_the_picked_link_once_and_the_drafter_never_sees_it(make_review_input):
-    agent = LinkAgent(plans=[picked(2)])
+    agent = LinkAgent(plans=[picked(SETUP)])
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with _worker(env, agent=agent):
             handle = await _start(env, make_review_input, "65_nudge", product_url=URL, related_links=LINKS)
@@ -310,7 +274,7 @@ async def test_a_nudged_redraft_gets_the_picked_link_once_and_the_drafter_never_
 
 @pytest.mark.asyncio
 async def test_an_assembled_draft_ends_with_the_related_link_its_plan_picked(make_review_input):
-    agent = LinkAgent(plans=[picked(2)])
+    agent = LinkAgent(plans=[picked(SETUP)])
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with _worker(env, agent=agent, draft_mode="assembled"):
             handle = await _start(env, make_review_input, "65_assembled", product_url=URL, related_links=LINKS)

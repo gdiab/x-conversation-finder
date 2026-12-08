@@ -181,6 +181,25 @@ def _optional_str_list(args: Dict[str, Any], key: str) -> List[str]:
     return value
 
 
+# Issue #65: the start tools' related_links parameter
+RELATED_LINKS_SCHEMA: Dict[str, Any] = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "https:// URL."},
+            "about": {"type": "string", "description": "One-line note on what it covers."},
+        },
+        "required": ["url", "about"],
+        "additionalProperties": False,
+    },
+    "description": (
+        "Optional related links (at most 8). A draft that names the product ends with "
+        "the one whose note fits the post, instead of the product URL."
+    ),
+}
+
+
 def _optional_related_links(args: Dict[str, Any]) -> List[Dict[str, str]]:
     """The related_links parameter (issue #65): a list of {url, about}
     objects with string values; the API validates the values."""
@@ -396,22 +415,7 @@ class McpServer:
                         "items": {"type": "string"},
                         "description": "Optional short key feature terms.",
                     },
-                    "related_links": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "url": {"type": "string", "description": "https:// URL."},
-                                "about": {"type": "string", "description": "One-line note on what it covers."},
-                            },
-                            "required": ["url", "about"],
-                            "additionalProperties": False,
-                        },
-                        "description": (
-                            "Optional related links (at most 8). A draft that names the product ends with "
-                            "the one whose note fits the post, instead of the product URL."
-                        ),
-                    },
+                    "related_links": RELATED_LINKS_SCHEMA,
                 },
                 "required": [
                     "account",
@@ -481,22 +485,7 @@ class McpServer:
                         "items": {"type": "string"},
                         "description": "Optional short key feature terms.",
                     },
-                    "related_links": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "url": {"type": "string", "description": "https:// URL."},
-                                "about": {"type": "string", "description": "One-line note on what it covers."},
-                            },
-                            "required": ["url", "about"],
-                            "additionalProperties": False,
-                        },
-                        "description": (
-                            "Optional related links (at most 8). A draft that names the product ends with "
-                            "the one whose note fits the post, instead of the product URL."
-                        ),
-                    },
+                    "related_links": RELATED_LINKS_SCHEMA,
                 },
                 "required": [
                     "post_url_or_id",
@@ -550,22 +539,7 @@ class McpServer:
                         "items": {"type": "string"},
                         "description": "Optional short key feature terms.",
                     },
-                    "related_links": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "url": {"type": "string", "description": "https:// URL."},
-                                "about": {"type": "string", "description": "One-line note on what it covers."},
-                            },
-                            "required": ["url", "about"],
-                            "additionalProperties": False,
-                        },
-                        "description": (
-                            "Optional related links (at most 8). A draft that names the product ends with "
-                            "the one whose note fits the post, instead of the product URL."
-                        ),
-                    },
+                    "related_links": RELATED_LINKS_SCHEMA,
                     "max_results": {
                         "type": "integer",
                         "minimum": 1,

@@ -15,8 +15,6 @@ from backend.models.summaries import DraftSummary, ResearchSummary
 from backend.models.written import DRAFT_MODE_WRITTEN
 from backend.planning import (
     NEEDS_WRITTEN_DRAFTS_RULE,
-    chosen_related_link_url,
-    related_link_about,
     needs_written_drafts_skip_reason,
     plan_conformance_failures,
     resolve_draft_mode,
@@ -269,9 +267,7 @@ class ReplyActivities:
             )
         activity.logger.info(f"Plan budget: {meter.summary()}")
         
-        errors = validate_reply_plan(plan, post.text, len(input.related_links or []))
-        # Issue #65: code, not the model, turns the pick into the link
-        plan.related_link_url = None if errors else chosen_related_link_url(plan, input.related_links)
+        errors = validate_reply_plan(plan, post.text)
         skip_rule = skip_reason = None
         if not errors:
             skip_reason = needs_written_drafts_skip_reason(
@@ -375,7 +371,6 @@ class ReplyActivities:
                         feature_terms=clean_feature_terms(input.key_features),
                         steer=input.steer,
                         max_chars=max_chars,
-                        link_about=related_link_about(input.plan, input.related_links),
                     ),
                     idempotency_key=input.idempotency_key,
                 )

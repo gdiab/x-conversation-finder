@@ -11,7 +11,6 @@ from typing import List, Optional, Tuple
 
 from backend.gate.sentence_boundary import CONTINUE, is_decoration, joined_boundary_at, period_boundary
 from backend.models.evidence import Segment
-from backend.models.related_link import RelatedLink
 from backend.models.reply_plan import REPLY_TYPES, ReplyPlan
 
 MAX_REASON_CHARS = 200
@@ -110,7 +109,7 @@ def _occurrences(text: str, sub: str) -> List[int]:
     return starts
 
 
-def validate_reply_plan(plan: ReplyPlan, post_text: str, related_link_count: int = 0) -> List[str]:
+def validate_reply_plan(plan: ReplyPlan, post_text: str) -> List[str]:
     """Check a proposed plan against the post. Returns failure reasons; empty means valid.
 
     Rules:
@@ -122,9 +121,6 @@ def validate_reply_plan(plan: ReplyPlan, post_text: str, related_link_count: int
       answered, or part of it).
     - mention_product is a boolean.
     - mention_product_reason is one non-empty line of at most MAX_REASON_CHARS.
-    - related_link (issue #65), when the watch has `related_link_count`
-      related links, is None or one of their numbers (1 to the count).
-      Without related links it is not asked for, and any value is ignored.
     """
     errors: List[str] = []
 
@@ -176,31 +172,7 @@ def validate_reply_plan(plan: ReplyPlan, post_text: str, related_link_count: int
     elif len(reason.strip()) > MAX_REASON_CHARS:
         errors.append(f"mention_product_reason must be at most {MAX_REASON_CHARS} characters")
 
-    choice = plan.related_link
-    if related_link_count and choice is not None and not (
-        isinstance(choice, int) and not isinstance(choice, bool) and 1 <= choice <= related_link_count
-    ):
-        errors.append(f"related_link must be a number from 1 to {related_link_count}, or null")
-
     return errors
-
-
-def related_link_about(plan: Optional[ReplyPlan], related_links: Optional[List[RelatedLink]]) -> str:
-    """The founder's note on the related link the plan picked (issue #65),
-    for the written drafter; "" without a pick."""
-    url = plan.related_link_url if plan is not None and plan.mention_product is True else None
-    return next((link.about for link in related_links or [] if url and link.url == url), "")
-
-
-def chosen_related_link_url(plan: ReplyPlan, related_links: Optional[List[RelatedLink]]) -> Optional[str]:
-    """The URL of the related link a valid plan picked (issue #65), or None:
-    None also when the plan says not to mention the product, since only a
-    draft that names the product gets a link."""
-    links = related_links or []
-    choice = plan.related_link
-    if plan.mention_product is not True or not isinstance(choice, int) or isinstance(choice, bool):
-        return None
-    return links[choice - 1].url if 1 <= choice <= len(links) else None
 
 
 def plan_conformance_failures(segments: List[Segment], plan: Optional[ReplyPlan]) -> List[str]:

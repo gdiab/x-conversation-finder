@@ -68,7 +68,7 @@ export interface ReplyPlan {
   mention_product_reason: string;
   model_used: string;
   // issue #65: the related link the plan picked; absent or null for none
-  related_link_url?: string | null;
+  related_link?: RelatedLink | null;
 }
 
 // Written drafts (issue #12; ADR-0006 amendment 2026-11-24): the model writes

@@ -8,16 +8,12 @@ from .needs_written_drafts import (
 )
 from .reply_plan_check import (
     MAX_REASON_CHARS,
-    chosen_related_link_url,
-    related_link_about,
     plan_conformance_failures,
     question_spans,
     validate_reply_plan,
 )
 
 __all__ = [
-    "chosen_related_link_url",
-    "related_link_about",
     "NO_PRODUCT_NAME_NOTE",
     "resolve_draft_mode",
     "NEEDS_WRITTEN_DRAFTS_ENABLED",

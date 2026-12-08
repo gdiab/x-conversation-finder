@@ -38,10 +38,6 @@ class WrittenDraftRequest:
     # append the watch's product URL (the plan says to mention the product):
     # X counts the link as 23 characters, plus the space before it.
     max_chars: int = 280
-    # issue #65: the founder's note on the related link the plan picked, which
-    # the reply will end with; the product sentence is written toward it.
-    # Empty without a pick. Never a claim source: the check reads the brief.
-    link_about: str = ""
 
 
 class ReplyAgentPort(ABC):
@@ -91,9 +87,9 @@ class ReplyAgentPort(ABC):
         when the Review drafts in written mode: product claims there come
         only from the brief, so the plan must not describe the product with
         the poster's own approach. `related_links` are the watch's related
-        links (issue #65): with any, the plan also says which one, by its
-        number from 1, fits the post (ReplyPlan.related_link), shown to the
-        model by its note only.
+        links (issue #65): with any, the plan also says which one fits the
+        post (ReplyPlan.related_link), shown to the model by number and note
+        only, and read back from the number.
         """
         pass
     

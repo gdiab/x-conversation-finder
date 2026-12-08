@@ -112,11 +112,9 @@ def watch_links(product_url: Optional[str], related_links: Optional[Sequence["Re
 
 def reply_link(plan: Optional["ReplyPlan"], product_url: Optional[str]) -> Optional[str]:
     """The link a passing draft that names the product gets (issue #65): the
-    related link the reply plan picked, else the watch's product URL. The
-    plan's pick is set by code only for a valid plan that says to mention
-    the product (plan_reply)."""
-    if plan is not None and plan.mention_product is True and plan.related_link_url:
-        return plan.related_link_url
+    related link the reply plan picked, else the watch's product URL."""
+    if plan is not None and plan.related_link is not None:
+        return plan.related_link.url
     return product_url
 
 
