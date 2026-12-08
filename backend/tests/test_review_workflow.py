@@ -433,7 +433,7 @@ async def test_review_workflow_claim_gate_regenerate_then_skip(make_review_input
     class BadClaimReplyAgent(FakeReplyAgent):  # issue #5: inherits plan()
         """Fake agent that generates unsupported claims for testing."""
         
-        async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
+        async def plan(self, post, evidence, idempotency_key, feedback=None, written=False, related_links=None):
             # issue #5: its drafts carry no claim segment, so plan no product
             # mention, as an observation (an answer without a mention would be
             # skipped by needs_written_drafts); this keeps the test about the

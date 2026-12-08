@@ -133,7 +133,7 @@ class ScriptedAgent(FakeReplyAgent):
         self.plans = 0
         self.written_seen = []  # the harness measures the written path: always True
 
-    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
+    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False, related_links=None):
         self.plans += 1
         self.written_seen.append(written)
         return await super().plan(post, evidence, idempotency_key, feedback, written)
@@ -398,7 +398,7 @@ async def test_a_plan_invalid_twice_is_cached_so_later_runs_leave_the_post_out(t
     reviews, _ = load_stored_reviews(_make_db(tmp_path / "cards.db"), TOPICS)
 
     class BadPlanner(ScriptedAgent):
-        async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
+        async def plan(self, post, evidence, idempotency_key, feedback=None, written=False, related_links=None):
             self.plans += 1
             self.written_seen.append(written)
             return dataclasses.replace(PLAN, target_point="not in the post")

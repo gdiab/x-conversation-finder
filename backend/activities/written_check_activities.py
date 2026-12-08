@@ -16,11 +16,18 @@ from temporalio.exceptions import ApplicationError
 from backend.activities.store_activities import card_post_text_removed, post_removal_recorded
 from backend.budget import meter_inference
 from backend.gate.brief import split_brief
-from backend.gate.product_link import PRODUCT_LINK_CHARS, append_product_link, linked_max_chars, strip_product_link
+from backend.gate.product_link import (
+    PRODUCT_LINK_CHARS,
+    append_product_link,
+    linked_max_chars,
+    reply_link,
+    strip_link,
+    watch_links,
+)
 from backend.gate.written_check import MAX_CHARS, judge, prepare_check
 from backend import review_docs
 from backend.gate.failures import PLAN_FAILURE_MARKER, DraftFailures
-from backend.models import ClaimGateResult, Evidence
+from backend.models import ClaimGateResult, Evidence, RelatedLink
 from backend.models.summaries import GateSummary
 from backend.models.written import WrittenCheckResult
 from backend.ports.claim_checker import ClaimCheckerPort
@@ -59,7 +66,9 @@ class CheckWrittenDraftInput:
 
     The activity is given no post text and no reply plan, only the post's id
     (to ask whether its removal was recorded) and the plan's product
-    decision, so nothing it passes to the checker can come from them.
+    decision, so nothing it passes to the checker can come from them. (Issue
+    #65: for the link appended to a passing model draft it reads the related
+    link the stored plan picked, a founder setting, after the check.)
     """
 
     text: str
@@ -89,6 +98,10 @@ class CheckWrittenDraftInput:
     # room for it. A founder's text that ends with it is checked without it.
     # Text-free inputs only.
     product_url: Optional[str] = None
+    # Issue #65: the watch's related links. A model draft gets the one its
+    # plan picked instead of the product URL; a founder's text that ends
+    # with any of the watch's links is checked without it.
+    related_links: Optional[List[RelatedLink]] = None
 
 
 def names_product(result: WrittenCheckResult, mention_product: Optional[bool]) -> bool:
@@ -191,11 +204,14 @@ class WrittenCheckActivities:
         history (issue #23); see CheckWrittenDraftInput."""
         workflow_id = activity.info().workflow_id
         what = "not checking"
+        link = None
         if input.source_is_founder_text:
             text = review_docs.load_doc(workflow_id, input.post_id, input.source_slot, str, what)
         else:
             evidence = review_docs.load_doc(workflow_id, input.post_id, input.source_slot, Evidence, what)
             text = evidence.draft.text if evidence.draft else ""
+            # Issue #65: the related link the plan picked, else the product URL
+            link = reply_link(evidence.reply_plan, input.product_url)
         # Issue #41: the sentences are checked without a trailing product
         # link. A founder's text keeps its link and is checked under the
         # budget X leaves after it; its result is kept by the whole text, as
@@ -203,13 +219,13 @@ class WrittenCheckActivities:
         # passed: a link already on it (this activity's own output, read
         # again on a retry, or the model's) is taken off, and the result is
         # kept by the sentences, so the link changes no check.
-        body, linked = strip_product_link(text, input.product_url)
+        body, linked = strip_link(text, watch_links(input.product_url, input.related_links))
         if input.source_is_founder_text:
-            max_chars = linked_max_chars(text, input.product_url, body, MAX_CHARS) if linked else MAX_CHARS
+            max_chars = linked_max_chars(text, linked, body, MAX_CHARS) if linked else MAX_CHARS
             link_chars = 0
             digest = review_docs.text_digest(text)
         else:
-            max_chars, link_chars = MAX_CHARS, (PRODUCT_LINK_CHARS if input.product_url else 0)
+            max_chars, link_chars = MAX_CHARS, (PRODUCT_LINK_CHARS if link else 0)
             digest = review_docs.text_digest(body)
         cache = review_docs.check_slot(input.kind, digest)
         result = review_docs.find_doc(workflow_id, input.post_id, cache, WrittenCheckResult)
@@ -224,10 +240,10 @@ class WrittenCheckActivities:
             target = review_docs.load_doc(workflow_id, input.post_id, input.record_slot, Evidence, what)
             if target.draft is not None:
                 record_written_check(target.draft, result)
-                if input.product_url:
+                if link:
                     # Issue #41: code, never the model, adds the link
                     target.draft.text = (
-                        append_product_link(body, input.product_url)
+                        append_product_link(body, link)
                         if names_product(result, input.mention_product) else body
                     )
                 draft_digest = review_docs.text_digest(target.draft.text)

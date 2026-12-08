@@ -4,7 +4,8 @@
  * Shows the reply type, the part of the post the reply responds to, and the
  * product-mention decision with its reason, so the founder can see why the
  * draft took the shape it did. A plan that failed validation is shown with
- * the reasons it was rejected.
+ * the reasons it was rejected. Issue #65: the related link the plan picked,
+ * which a draft that names the product ends with, and its note.
  */
 
 import type { ReviewCard as ReviewCardType } from '../api/client';
@@ -52,6 +53,12 @@ export function ReplyPlanPanel({ evidence, edited }: ReplyPlanPanelProps) {
             <span className="app-muted"> — {plan.mention_product_reason}</span>
           )}
         </div>
+        {plan.related_link && (
+          <div style={{ marginTop: 'var(--op-space-1)' }}>
+            <strong>Link:</strong> {plan.related_link.url}
+            <span className="app-muted"> — {plan.related_link.about}</span>
+          </div>
+        )}
         {plan.mention_product === false && !rejected && edited && evidence.draft && (
           <div className="ev-note">
             The drafted reply had no product claim; the text below has since been edited (see the edit gate results).

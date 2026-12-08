@@ -4,7 +4,7 @@
 
 import { useState } from 'react';
 import { Banner, Button, Input, Section, Textarea } from '@outpost/ds';
-import { startWatch } from '../api/client';
+import { startWatch, type RelatedLink } from '../api/client';
 import { BriefSuggestions } from './BriefSuggestions';
 
 interface StartWatchFormProps {
@@ -53,6 +53,44 @@ export function productUrlError(value: string): string | null {
   return null;
 }
 
+// The server's limits (backend/gate/product_link.py)
+const MAX_RELATED_LINKS = 8;
+const MAX_RELATED_LINK_ABOUT_CHARS = 200;
+
+/**
+ * The "Related links" field (issue #65): one link per line, an https:// URL,
+ * a space, and a note on what it covers. Blank lines are skipped. Returns the
+ * links, or why the field cannot be used; the server checks the same rules.
+ */
+export function parseRelatedLinks(value: string, productUrl: string): { links: RelatedLink[]; error: string | null } {
+  const links: RelatedLink[] = [];
+  const seen = new Set([productUrl.trim()]);
+  const lines = value.split('\n').map((line) => line.trim()).filter(Boolean);
+  if (lines.length > MAX_RELATED_LINKS) {
+    return { links, error: `Enter at most ${MAX_RELATED_LINKS} related links.` };
+  }
+  for (const [index, line] of lines.entries()) {
+    const [url, ...words] = line.split(/\s+/);
+    const about = words.join(' ');
+    const label = `Related link ${index + 1}`;
+    if (productUrlError(url) !== null) {
+      return { links, error: `${label}: start the line with one https:// link, for example https://example.com/post.` };
+    }
+    if (seen.has(url)) {
+      return { links, error: `${label}: this link is already listed, or is the product URL.` };
+    }
+    if (!about) {
+      return { links, error: `${label}: after the link, add a note on what it covers.` };
+    }
+    if (about.length > MAX_RELATED_LINK_ABOUT_CHARS) {
+      return { links, error: `${label}: keep the note to ${MAX_RELATED_LINK_ABOUT_CHARS} characters.` };
+    }
+    seen.add(url);
+    links.push({ url, about });
+  }
+  return { links, error: null };
+}
+
 export function StartWatchForm({ onSuccess }: StartWatchFormProps) {
   const [account, setAccount] = useState('');
   const [topic, setTopic] = useState('');
@@ -62,6 +100,7 @@ export function StartWatchForm({ onSuccess }: StartWatchFormProps) {
   const [alsoCalled, setAlsoCalled] = useState('');
   const [keyFeatures, setKeyFeatures] = useState('');
   const [productUrl, setProductUrl] = useState('');
+  const [relatedLinks, setRelatedLinks] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -80,6 +119,11 @@ export function StartWatchForm({ onSuccess }: StartWatchFormProps) {
       setError(urlError);
       return;
     }
+    const related = parseRelatedLinks(relatedLinks, productUrl);
+    if (related.error) {
+      setError(related.error);
+      return;
+    }
     
     setLoading(true);
     setError(null);
@@ -94,6 +138,7 @@ export function StartWatchForm({ onSuccess }: StartWatchFormProps) {
         product_aliases: parseCommaList(alsoCalled),
         key_features: parseCommaList(keyFeatures),
         product_url: productUrl.trim(),
+        related_links: related.links,
       });
       
       setSuccess(result.message);
@@ -193,6 +238,22 @@ export function StartWatchForm({ onSuccess }: StartWatchFormProps) {
             />
           </div>
         </fieldset>
+
+        <div className="sw-brief">
+          <Textarea
+            label="Related links (optional):"
+            value={relatedLinks}
+            onChange={(e) => setRelatedLinks(e.target.value)}
+            rows={3}
+            placeholder="e.g., https://example.com/blog/retries How Acme Relay retries failed deliveries"
+            hint={
+              'One link per line: an https:// link, a space, and a note on what it covers ' +
+              `(at most ${MAX_RELATED_LINK_ABOUT_CHARS} characters), such as a post about one feature. When a draft names the product, the reply ` +
+              'plan picks the link whose note fits the post, and the draft ends with it instead of the product ' +
+              'URL; with no fitting link it ends with the product URL. A link to a post on X shows as a quoted post.'
+            }
+          />
+        </div>
 
         <div className="sw-brief">
           <Textarea

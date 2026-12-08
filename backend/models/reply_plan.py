@@ -12,8 +12,10 @@ Literal, so that a plan with an unknown type still decodes and reaches
 validation, which rejects it with a reason.
 """
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Dict, Literal, Optional, Tuple
+
+from .related_link import RelatedLink
 
 ReplyTypeStr = Literal["answer_question", "add_observation", "share_experience"]
 
@@ -36,6 +38,10 @@ class ReplyPlan:
     - mention_product: True or False; None only when the model returned a
       non-boolean, which validation rejects
     - mention_product_reason: one line explaining the mention_product decision
+    - related_link (issue #65): the watch's related link the planner picked,
+      read from the model's number where its answer is parsed
+      (pick_related_link); None for none. The link a passing draft that names
+      the product gets instead of the product URL (product_link.reply_link)
     - model_used, input_tokens, output_tokens: provenance and budget usage
     """
 
@@ -44,6 +50,7 @@ class ReplyPlan:
     mention_product: Optional[bool]
     mention_product_reason: str
     model_used: str = ""
+    related_link: Optional[RelatedLink] = None
     input_tokens: int = 0
     output_tokens: int = 0
 
@@ -62,6 +69,7 @@ def reply_plan_card_fields(evidence: Any) -> Dict[str, Any]:
             "mention_product": plan.mention_product,
             "mention_product_reason": plan.mention_product_reason,
             "model_used": plan.model_used,
+            "related_link": asdict(plan.related_link) if getattr(plan, "related_link", None) else None,  # issue #65
         },
         "reply_plan_errors": list(getattr(evidence, "reply_plan_errors", None) or []),
         "reply_plan_attempts": getattr(evidence, "reply_plan_attempts", 0) or 0,

@@ -804,7 +804,7 @@ class SeeingAgent(FakeReplyAgent):
         super().__init__()
         self.seen = []
 
-    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
+    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False, related_links=None):
         self.seen.append(("plan", evidence.author_thread))
         return await super().plan(post, evidence, idempotency_key, feedback, written)
 

@@ -33,21 +33,28 @@ export const X_LINK_CHARS = 23;
 
 /**
  * A text's length as the server's check counts it (backend/gate/product_link.py):
- * the text without surrounding whitespace, and the watch's product URL, when
- * it is the last word (after whitespace, or alone), as X_LINK_CHARS plus the
- * whitespace typed before it. Every other character, other links included,
- * counts as typed.
+ * the text without surrounding whitespace, and one of the watch's links (its
+ * product URL or a related link, issue #65), when it is the last word (after
+ * whitespace, or alone), as X_LINK_CHARS plus the whitespace typed before
+ * it; the longest link that matches. Every other character, other links
+ * included, counts as typed.
  */
-export function xLength(text: string, productUrl?: string | null): number {
+export function xLength(text: string, links: readonly string[]): number {
   const trimmed = text.trimEnd();
-  if (productUrl && trimmed.endsWith(productUrl)) {
-    const before = trimmed.slice(0, trimmed.length - productUrl.length);
+  for (const link of [...links].filter(Boolean).sort((a, b) => b.length - a.length)) {
+    if (!trimmed.endsWith(link)) continue;
+    const before = trimmed.slice(0, trimmed.length - link.length);
     if (before === '' || /\s$/.test(before)) {
       const body = before.trimEnd();
       return body.trimStart().length + (before.length - body.length) + X_LINK_CHARS;
     }
   }
   return text.trim().length;
+}
+
+/** The links a draft of the card's watch can end with: the product URL, then the related links. */
+export function watchLinks(evidence: { product_url?: string | null; related_links?: { url: string }[] | null }): string[] {
+  return [evidence.product_url ?? '', ...(evidence.related_links ?? []).map((link) => link.url)].filter(Boolean);
 }
 
 const POST_TEXT_REMOVED = '[removed - post deleted]';
@@ -362,7 +369,7 @@ export function ReviewCard({ card, onUpdate }: ReviewCardProps) {
   const title = author ? `Review: ${author.username}` : 'Review';
   const skipped = card.status === 'skipped';
   const skipText = card.skip_reason || card.evidence.skip_reason || 'No reason recorded';
-  const editLength = xLength(editText, card.evidence.product_url);
+  const editLength = xLength(editText, watchLinks(card.evidence));
   // issue #50: the card's state lives here, not in the detail view, so
   // closing the view keeps an unsaved edit, a typed URL or a nudge. The
   // collapsed card says so, and says when a result is waiting to be read.

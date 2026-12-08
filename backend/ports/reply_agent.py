@@ -15,7 +15,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from backend.models import BriefSentence, Evidence, Post, ReplyPlan
+from backend.models import BriefSentence, Evidence, Post, RelatedLink, ReplyPlan
 
 
 @dataclass
@@ -71,6 +71,7 @@ class ReplyAgentPort(ABC):
         idempotency_key: str,
         feedback: Optional[List[str]] = None,
         written: bool = False,
+        related_links: Optional[List[RelatedLink]] = None,
     ) -> ReplyPlan:
         """
         Plan the reply before drafting (issue #5).
@@ -85,7 +86,10 @@ class ReplyAgentPort(ABC):
         is a configuration error and may raise (issue #8). `written` is true
         when the Review drafts in written mode: product claims there come
         only from the brief, so the plan must not describe the product with
-        the poster's own approach.
+        the poster's own approach. `related_links` are the watch's related
+        links (issue #65): with any, the plan also says which one fits the
+        post (ReplyPlan.related_link), shown to the model by number and note
+        only, and read back from the number.
         """
         pass
     

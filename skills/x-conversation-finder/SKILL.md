@@ -51,6 +51,7 @@ xcf watch start \
   --product-brief "<founder-authored product brief>" \
   --alias "<optional alias>" \
   --key-feature "<optional short feature term>" \
+  --related-link "https://example.com/blog/post <optional one-line note on what it covers>" \
   --json
 
 # Stop a running watch (required before changing a watch's brief or product settings)
@@ -80,6 +81,8 @@ xcf reviews start "https://x.com/<author>/status/<post_id>" \
   --product-brief "<founder-authored product brief>" \
   --json
 ```
+
+Related links (`--related-link`, repeatable, at most 8): a draft that names the product ends with the one whose note fits the post, instead of the product URL.
 
 Tip: Use `xcf brief suggest <product_url> --json` to propose founder-checkable brief additions from a product page (check `xcf brief cost --json` first if needed).
 

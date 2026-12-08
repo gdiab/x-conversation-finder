@@ -28,7 +28,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text as sql_text
 from temporalio.api.workflowservice.v1 import GetSystemInfoRequest
 from temporalio.client import Client, WorkflowExecutionStatus, WorkflowUpdateFailedError
@@ -36,6 +36,7 @@ from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
 from backend.config import get_settings
+from backend.models import RelatedLink
 from backend.workflows import TopicWatchInput, ReviewInput
 from backend.workflows.topic_watch import TopicWatchWorkflow
 from backend.search_errors import SEARCH_FAILURE_WARNING_THRESHOLD
@@ -62,7 +63,7 @@ from backend.activities.store_activities import (
 from backend import review_docs
 from backend.gate.failures import DraftFailures, nudge_rejection_message, nudge_rejection_reasons
 from backend.database import db_session, init_db
-from backend.gate.product_link import product_url_error
+from backend.gate.product_link import product_url_error, related_links_error
 from backend.gate.written_check import MAX_FEATURE_TERM_WORDS, clean_feature_terms, feature_term_words
 from backend.budget import get_today_budget
 from backend.skipped_accounts import (
@@ -654,6 +655,12 @@ MAX_PRODUCT_ALIASES = 10
 MAX_KEY_FEATURES = 20
 
 
+class RelatedLinkRequest(BaseModel):
+    """One of the Start Watch form's related links (issue #65)."""
+    url: str
+    about: str
+
+
 class _ProductContextRequest(BaseModel):
     """Shared validated product/watch fields for watch, on-demand review, and one-shot search."""
     account: str
@@ -671,6 +678,10 @@ class _ProductContextRequest(BaseModel):
     # issue #41 (George's decision, 2026-11-26): the form's required "Product
     # URL" (https). Code appends it to drafts that name the product.
     product_url: str
+    # issue #65 (George's decision, 2026-12-08): the form's optional related
+    # links. The reply plan picks the one that fits a post, and a draft that
+    # names the product ends with it instead of the product URL.
+    related_links: List[RelatedLinkRequest] = Field(default_factory=list)
 
     @field_validator("account")
     @classmethod
@@ -764,6 +775,17 @@ class _ProductContextRequest(BaseModel):
             raise ValueError(f"At most {MAX_KEY_FEATURES} key features")
         return features
 
+    @model_validator(mode="after")
+    def related_links_are_valid(self) -> "_ProductContextRequest":
+        """Trims each link and refuses a list the watch could not use; checked
+        after the fields so a repeat of the product URL is found."""
+        links = [RelatedLink(url=link.url.strip(), about=" ".join(link.about.split())) for link in self.related_links]
+        error = related_links_error(links, self.product_url)
+        if error:
+            raise ValueError(error)
+        self.related_links = [RelatedLinkRequest(url=link.url, about=link.about) for link in links]
+        return self
+
     def to_product_context(self) -> ProductContext:
         return ProductContext(
             account=self.account,
@@ -773,6 +795,7 @@ class _ProductContextRequest(BaseModel):
             product_url=self.product_url,
             product_aliases=list(self.product_aliases),
             key_features=list(self.key_features),
+            related_links=[RelatedLink(url=link.url, about=link.about) for link in self.related_links],
         )
 
 
@@ -934,6 +957,8 @@ async def start_watch(request: StartWatchRequest):
                 product_aliases=request.product_aliases,
                 key_features=request.key_features,
                 product_url=request.product_url,
+                # None, not [], for a watch without them: its input is as before
+                related_links=[RelatedLink(url=link.url, about=link.about) for link in request.related_links] or None,
             ),
             id=workflow_id,
             task_queue="x-conversation-finder",

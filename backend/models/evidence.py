@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional, Literal
 
+from .related_link import RelatedLink
 from .reply_plan import ReplyPlan
 from .written import DRAFT_MODE_ASSEMBLED, SentenceCheck, WrittenDraftInfo
 
@@ -222,6 +223,9 @@ class Evidence:
     # (the edit box counts the link as the check does). None for a watch
     # started without one, and on cards drafted before the field existed.
     product_url: Optional[str] = None
+    # Issue #65: the watch's related links, recorded with the product URL
+    # for the same reason. None for a watch without them.
+    related_links: Optional[List[RelatedLink]] = None
     # The author's own thread around the post, read after research and
     # before the plan (Reviews started with only a post id). The plan and
     # drafts see it as context; the card shows it. None on cards researched

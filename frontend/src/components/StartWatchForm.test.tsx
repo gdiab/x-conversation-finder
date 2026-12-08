@@ -1,7 +1,7 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { parseCommaList, productUrlError, StartWatchForm } from './StartWatchForm';
+import { parseCommaList, parseRelatedLinks, productUrlError, StartWatchForm } from './StartWatchForm';
 import { getBriefSuggestionCost, startWatch } from '../api/client';
 
 vi.mock('../api/client', async (importOriginal) => {
@@ -47,8 +47,10 @@ describe('StartWatchForm: product name, "Also called" and "Key features" (issue 
     render(<StartWatchForm onSuccess={vi.fn()} />);
 
     const labels = screen.getAllByText(/:$/, { selector: 'label' }).map((label) => label.textContent?.trim());
-    expect(labels.slice(-5)).toEqual([
-      'Product name:', 'Product URL:', 'Also called (optional):', 'Key features (optional):', 'Product Brief:',
+    // issue #65: Related links sit between the product fields and the brief
+    expect(labels.slice(-6)).toEqual([
+      'Product name:', 'Product URL:', 'Also called (optional):', 'Key features (optional):',
+      'Related links (optional):', 'Product Brief:',
     ]);
   });
 
@@ -73,6 +75,7 @@ describe('StartWatchForm: product name, "Also called" and "Key features" (issue 
       product_aliases: ['Relay', 'AcmeRelay'],
       key_features: ['Signed deliveries', 'Delivery replay'],
       product_url: 'https://example.com/acme-relay',
+      related_links: [],
     });
     expect(await screen.findByText("Started watch for topic 'webhooks'")).toBeInTheDocument();
     expect(onSuccess).toHaveBeenCalledTimes(1);
@@ -164,5 +167,60 @@ describe('parseCommaList', () => {
     expect(parseCommaList(' , ,')).toEqual([]);
     expect(parseCommaList('Relay')).toEqual(['Relay']);
     expect(parseCommaList(' Acme   Relay ,Relay,  relay , AR')).toEqual(['Acme Relay', 'Relay', 'AR']);
+  });
+});
+
+describe('StartWatchForm: related links (issue #65)', () => {
+  it('sends one link per line with its note', async () => {
+    const user = userEvent.setup();
+    startWatchMock.mockResolvedValue({ workflow_id: 'watch:x:y', message: 'ok' });
+    render(<StartWatchForm onSuccess={vi.fn()} />);
+
+    await fillRequired(user);
+    await user.type(screen.getByLabelText('Product name:'), 'Acme Relay');
+    await user.type(
+      screen.getByLabelText('Related links (optional):'),
+      '  https://example.com/blog/retries   How Acme Relay   retries deliveries \n\nhttps://x.com/example_dev/status/1 Setup walkthrough',
+    );
+    await user.click(screen.getByRole('button', { name: 'Start Watch' }));
+
+    expect(startWatchMock.mock.calls[0][0].related_links).toEqual([
+      { url: 'https://example.com/blog/retries', about: 'How Acme Relay retries deliveries' },
+      { url: 'https://x.com/example_dev/status/1', about: 'Setup walkthrough' },
+    ]);
+  });
+
+  it('refuses a link without a note without calling the API', async () => {
+    const user = userEvent.setup();
+    render(<StartWatchForm onSuccess={vi.fn()} />);
+
+    await fillRequired(user);
+    await user.type(screen.getByLabelText('Product name:'), 'Acme Relay');
+    await user.type(screen.getByLabelText('Related links (optional):'), 'https://example.com/blog/retries');
+    await user.click(screen.getByRole('button', { name: 'Start Watch' }));
+
+    expect(await screen.findByText(/Related link 1: after the link, add a note/)).toBeInTheDocument();
+    expect(startWatchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('parseRelatedLinks', () => {
+  const product = 'https://example.com/acme-relay';
+
+  it('reads a URL and a note per line and skips blank lines', () => {
+    expect(parseRelatedLinks('', product)).toEqual({ links: [], error: null });
+    expect(parseRelatedLinks('\n https://example.com/a  One  note \n', product)).toEqual({
+      links: [{ url: 'https://example.com/a', about: 'One note' }], error: null,
+    });
+  });
+
+  it('refuses what the server refuses', () => {
+    expect(parseRelatedLinks('http://example.com/a note', product).error).toMatch(/Related link 1: start the line/);
+    expect(parseRelatedLinks(`${product} again`, product).error).toMatch(/already listed, or is the product URL/);
+    expect(parseRelatedLinks('https://example.com/a x\nhttps://example.com/a y', product).error)
+      .toMatch(/Related link 2: this link is already listed/);
+    expect(parseRelatedLinks(`https://example.com/a ${'n'.repeat(201)}`, product).error).toMatch(/200 characters/);
+    const nine = Array.from({ length: 9 }, (_, i) => `https://example.com/${i} note`).join('\n');
+    expect(parseRelatedLinks(nine, product).error).toBe('Enter at most 8 related links.');
   });
 });

@@ -30,7 +30,7 @@ from backend.gate.product_link import (
     PRODUCT_LINK_CHARS,
     append_product_link,
     product_url_error,
-    strip_product_link,
+    strip_link,
     writer_max_chars,
 )
 from backend.gate.written_check import judge, prepare_check
@@ -96,12 +96,12 @@ async def _approve(handle, text, gate_state=None, post_anyway=False):
 
 def test_append_and_strip_the_link():
     assert append_product_link("Hi there. ", URL) == f"Hi there. {URL}"
-    assert strip_product_link(f"Hi there. {URL}", URL) == ("Hi there.", True)
-    assert strip_product_link(f"Hi there.\n{URL}\n", URL) == ("Hi there.", True)
+    assert strip_link(f"Hi there. {URL}", [URL]) == ("Hi there.", URL)
+    assert strip_link(f"Hi there.\n{URL}\n", [URL]) == ("Hi there.", URL)
     # Not the last word, not the same URL, glued to the text, or no URL set
     for text in (f"See {URL} today.", f"Hi. {URL}.", f"Hi. {URL}/docs", f"Hi.{URL}", "Hi."):
-        assert strip_product_link(text, URL) == (text, False)
-    assert strip_product_link(f"Hi. {URL}", None) == (f"Hi. {URL}", False)
+        assert strip_link(text, [URL]) == (text, None)
+    assert strip_link(f"Hi. {URL}", []) == (f"Hi. {URL}", None)
 
 
 def test_the_writer_budget_leaves_room_for_the_link_only_when_the_plan_names_the_product():
@@ -540,7 +540,7 @@ def test_the_link_budget_counts_the_whitespace_typed_before_the_link():
 
     for separator, expected in ((" ", 256), ("\n\n", 255), ("   ", 254)):
         text = f"Hi.{separator}{URL}"
-        body, linked = strip_product_link(text, URL)
+        body, linked = strip_link(text, [URL])
         assert linked and linked_max_chars(text, URL, body, 280) == expected
 
 

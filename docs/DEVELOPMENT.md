@@ -241,6 +241,16 @@ The Start Watch form's required "Product URL" is stored on the watch (`TopicWatc
 - **Card.** The card shows the draft with the link, and Copy Draft copies it. Approve names that text, as before.
 - **Existing watches and Reviews.** A watch started before the field has no URL, and neither do its Reviews: their drafts get no link. Reviews already running keep their input. To give a watch the link, stop it and start it again with the same settings plus the URL (see "Using the System"). A Review whose input carries the post (recorded before issue #23) never has a URL.
 
+### Related links (ADR-0006 amendment 2026-12-08, issue #65)
+
+The Start Watch form's optional "Related links" field takes one link per line: an https URL, a space, and a one-line note on what it covers (at most 8 links, notes of at most 200 characters). The CLI takes `--related-link "<url> <note>"` (repeatable) and the MCP start tools a `related_links` list of `{url, about}`. They are stored on the watch (`TopicWatchInput.related_links`) and passed to its Reviews.
+
+- **The pick.** With related links, the reply plan prompt lists them by number and note, without the URLs (`related_links_for_plan` in `backend/adapters/plain_reply_agent.py`), and the plan returns `related_link`, a number or null. The adapter reads it once into the picked link, `ReplyPlan.related_link` (`pick_related_link` in `backend/models/related_link.py`): anything but a listed number, or a plan that does not say to mention the product, is no pick.
+- **The drafter.** The written drafter's prompt quotes the picked link's note from the plan and asks for the product sentence on what that post covers, from the brief (`related_link_note`). The URL is never in a prompt.
+- **The link.** `reply_link` (`backend/gate/product_link.py`) is the picked link, else the Product URL. The writer budget, the append in `check_written_draft` and `claim_gate`, and the redraft's stripping use it, with the Product URL rules above.
+- **Edits.** `strip_link` takes off a trailing link that is any of `watch_links` (the Product URL, then the related links; the longest that matches). The card lists the watch's links (`evidence.related_links`) for the edit box's counter, and the plan panel shows the picked link with its note.
+- **Eval.** `scripts/redraft_harness.py export-settings` exports a watch's related links; with related links in the settings file, the harness plans each post again (a stored plan has no pick; cached under `<workflow id>:related_links`) and reports the link each post would end with.
+
 ### Brief suggestions from the product page (ADR-0006 amendment 2026-11-26, issue #42)
 
 On the Start Watch form, **Suggest brief additions** (below the brief) reads the page at the Product URL and asks the model once for facts the brief does not state yet. The button is on once the Product URL is valid and the cost has loaded; next to it the form shows the call's worst case (`GET /api/brief/suggestions/cost`: the prompt with the page and the brief at their caps plus `SUGGEST_MAX_OUTPUT_TOKENS`, priced with the inference token prices; about $0.013 with `gpt-4o-mini`, rounded up; the README prompt and the web-page prompt are both covered).

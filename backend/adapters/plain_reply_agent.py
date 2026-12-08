@@ -7,7 +7,7 @@ This is the baseline for ADR-0006 evaluation.
 
 import json
 import re
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from openai import AsyncOpenAI
 from backend.adapters.metered_completion import metered_json_completion, raise_if_truncated
@@ -19,10 +19,12 @@ from backend.models import (
     Claim,
     ClaimGateResult,
     Draft,
+    RelatedLink,
     ReplyFit,
     ReplyPlan,
 )
 from backend.config.confidence import POST_KINDS
+from backend.models.related_link import pick_related_link
 from backend.models.reply_plan import REPLY_TYPE_DESCRIPTIONS
 from backend.planning import MAX_REASON_CHARS
 from backend.ports import ReplyAgentPort
@@ -266,7 +268,7 @@ def format_plan_for_prompt(plan: ReplyPlan, with_reason: bool = True) -> str:
     )
 
 
-def _parse_plan(result: object) -> dict:
+def _parse_plan(result: object, related_links: Optional[List[RelatedLink]] = None) -> dict:
     """Read the model's plan JSON without coercion; validation judges the values.
 
     Missing or wrongly typed values become "" or None so that validation
@@ -284,7 +286,29 @@ def _parse_plan(result: object) -> dict:
         "target_point": target_point.strip() if isinstance(target_point, str) else "",
         "mention_product": mention if isinstance(mention, bool) else None,
         "mention_product_reason": reason.strip() if isinstance(reason, str) else "",
+        # Issue #65: the picked link, read from its number once, here
+        "related_link": pick_related_link(result.get("related_link"), mention, related_links),
     }
+
+
+def related_links_for_plan(related_links: Optional[List[RelatedLink]]) -> Tuple[str, str]:
+    """The plan prompt's related links (issue #65): the list, by number and
+    the founder's note (never the URL, which the model need not copy), and
+    the related_link key. Both empty without related links."""
+    if not related_links:
+        return "", ""
+    listed = "\n".join(f"{number}. {link.about}" for number, link in enumerate(related_links, 1))
+    return (
+        "\n\nRelated links: the founder's posts and pages about the product, each with the founder's\n"
+        "note on what it covers. They are not founder material: they never decide mention_product.\n"
+        f"{listed}",
+        "\n- related_link: decide it after mention_product, which you decide from the founder material\n"
+        "  alone, as if there were no related links. When mention_product is true, the number of the\n"
+        "  related link whose note is about the same specific problem or question as the target point;\n"
+        "  otherwise null. Most replies get null: a link about the product in general, or about a\n"
+        "  different problem, is worse than none, and null gives the reply the product's main link.\n"
+        "  null when mention_product is false.",
+    )
 
 
 # Written mode only (the assembled plan prompt is unchanged): in the PR #59
@@ -400,6 +424,18 @@ def product_link_note(max_chars: int) -> str:
     )
 
 
+def related_link_note(about: str, name: str) -> str:
+    """Issue #65: the reply ends with the related link the plan picked; the
+    drafter is told what it covers, so the product sentence leads into it.
+    What the sentence says still comes only from the brief."""
+    if not about:
+        return ""
+    return (
+        f"\n  The link is the founder's related post, about: \"{about}\". Write the sentence about {name}"
+        "\n  on what that post covers, with the brief sentences that say it, so the reply leads into the link."
+    )
+
+
 def build_written_draft_prompt(request: WrittenDraftRequest) -> str:
     """The written drafter's prompt: the post, the plan and the numbered brief."""
     name = request.product_name
@@ -412,7 +448,8 @@ def build_written_draft_prompt(request: WrittenDraftRequest) -> str:
         terms = "; or use any of these key features: " + ", ".join(request.feature_terms)
 
     product_rule = written_product_rule(name, request.plan.mention_product)
-    link_note = product_link_note(request.max_chars)
+    picked = request.plan.related_link
+    link_note = product_link_note(request.max_chars) + related_link_note(picked.about if picked else "", name)
 
     previous = ""
     failures = ""
@@ -655,10 +692,14 @@ Most posts are not reply opportunities. Do not stretch a post to fit the brief."
         idempotency_key: str,
         feedback: Optional[List[str]] = None,
         written: bool = False,
+        related_links: Optional[List[RelatedLink]] = None,
     ) -> ReplyPlan:
         """Plan the reply (issue #5): one JSON-mode call, validated by the activity.
         written: the Review drafts in written mode; its prompt adds
-        WRITTEN_PLAN_SOURCE_RULE (the assembled prompt is unchanged)."""
+        WRITTEN_PLAN_SOURCE_RULE (the assembled prompt is unchanged).
+        related_links (issue #65): listed by their notes, without the URLs,
+        and the plan picks one by number, read back by pick_related_link;
+        without them the prompt is unchanged."""
         materials = "\n".join(f"- {m.passage}" for m in evidence.founder_materials) or "(none)"
         feedback_text = ""
         if feedback:
@@ -669,6 +710,7 @@ Most posts are not reply opportunities. Do not stretch a post to fit the brief."
             )
 
         source_rule = WRITTEN_PLAN_SOURCE_RULE if written else ""
+        links_text, link_key = related_links_for_plan(related_links)
         prompt = f"""Plan a reply to this X post. Decide HOW to reply; do not write the reply.
 
 Post (verbatim, between the markers):
@@ -679,7 +721,7 @@ POST>>>{author_thread_for_prompt(evidence, THREAD_USE_PLAN)}
 Why this post was surfaced: {evidence.why_it_fits}
 
 What the founder's material says about the product:
-{materials}
+{materials}{links_text}
 
 Return a JSON object with exactly these keys:
 - reply_type: one of
@@ -693,7 +735,7 @@ Return a JSON object with exactly these keys:
   point and the founder material above supports it. false is a normal outcome, for example
   when the poster asks for something else, shares their own work, or a product mention would
   read as a pitch.
-- mention_product_reason: one line, at most {MAX_REASON_CHARS} characters, explaining that decision.{source_rule}{feedback_text}"""
+- mention_product_reason: one line, at most {MAX_REASON_CHARS} characters, explaining that decision.{source_rule}{link_key}{feedback_text}"""
 
         response = await self._complete(
             "plan",
@@ -711,7 +753,7 @@ Return a JSON object with exactly these keys:
             result = json.loads(response.choices[0].message.content)
         except (TypeError, ValueError):
             result = {}
-        fields = _parse_plan(result)
+        fields = _parse_plan(result, related_links)
 
         usage = response.usage
         return ReplyPlan(

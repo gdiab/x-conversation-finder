@@ -114,14 +114,19 @@ describe('ReviewCard: skipped card', () => {
 describe('xLength (issue #41)', () => {
   const url = 'https://example.com/acme';
   it('counts the trailing product URL as 23 plus the whitespace before it', () => {
-    expect(xLength(`Hi. ${url}`, url)).toBe(3 + 1 + 23);
-    expect(xLength(`Hi.\n\n${url}  `, url)).toBe(3 + 2 + 23);
-    expect(xLength(url, url)).toBe(23);
+    expect(xLength(`Hi. ${url}`, [url])).toBe(3 + 1 + 23);
+    expect(xLength(`Hi.\n\n${url}  `, [url])).toBe(3 + 2 + 23);
+    expect(xLength(url, [url])).toBe(23);
   });
   it('counts any other link, or the URL glued to a word, as typed', () => {
-    expect(xLength(`Hi. https://other.example.com/long`, url)).toBe(34);
-    expect(xLength(`Hi.${url}`, url)).toBe(3 + url.length);
-    expect(xLength(`Hi. ${url}`, null)).toBe(4 + url.length);
+    expect(xLength(`Hi. https://other.example.com/long`, [url])).toBe(34);
+    expect(xLength(`Hi.${url}`, [url])).toBe(3 + url.length);
+    expect(xLength(`Hi. ${url}`, [])).toBe(4 + url.length);
+    // issue #65: any of the watch's links counts as a link, the longest that matches
+    const related = 'https://x.com/example_dev/status/1111';
+    expect(xLength(`Hi. ${related}`, [url, related])).toBe(3 + 1 + 23);
+    expect(xLength(`Hi. ${url}/docs`, [url, `${url}/docs`])).toBe(3 + 1 + 23);
+    expect(xLength(`Hi. ${related}`, [url])).toBe(4 + related.length);
   });
 });
 

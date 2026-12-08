@@ -18,10 +18,10 @@ from temporalio import activity
 import re
 import unicodedata
 
-from backend.models import FounderMaterial, Segment, ClaimGateResult, SentenceGateResult
+from backend.models import FounderMaterial, RelatedLink, Segment, ClaimGateResult, SentenceGateResult
 from backend.models.summaries import GateSummary
 from backend.gate.product_link import (
-    PRODUCT_LINK_CHARS, X_LINK_CHARS, append_product_link, linked_max_chars, strip_product_link,
+    PRODUCT_LINK_CHARS, X_LINK_CHARS, append_product_link, linked_max_chars, reply_link, strip_link, watch_links,
 )
 from backend.review_docs import text_free_activity as _text_free_activity
 from backend.gate.non_claim_set import (
@@ -72,7 +72,8 @@ class ClaimGateInput:
     # Issue #41: the watch's "Product URL" (None for a watch started without
     # it). A passing draft that names the product (the plan says to mention
     # it, or it has a claim segment) gets it appended, and its text must
-    # leave room for it. Text-free inputs only.
+    # leave room for it. Text-free inputs only. Issue #65: a related link
+    # the reply plan picked replaces it (read from the stored plan).
     product_url: Optional[str] = None
 
 
@@ -295,6 +296,9 @@ class EditedTextGateInput:
     # Issue #41: the watch's "Product URL". An edit that ends with it is
     # checked without it, under the length X leaves after the link.
     product_url: Optional[str] = None
+    # Issue #65: the watch's related links; an edit that ends with one is
+    # checked the same way
+    related_links: Optional[List[RelatedLink]] = None
 
 
 # SentenceGateResult is defined in backend.models.review and re-exported here
@@ -339,14 +343,14 @@ async def verify_edited_text(input: EditedTextGateInput) -> Union[List[SentenceG
     evidence = review_docs.load_doc(workflow_id, input.post_id, input.evidence_slot, Evidence, what)
     # Issue #41: the sentences are checked without a trailing product link;
     # the link is not required, but with it the sentences get what X leaves
-    body, linked = strip_product_link(text, input.product_url)
+    body, linked = strip_link(text, watch_links(input.product_url, input.related_links))
     results = await _verify_edited_text(EditedTextGateInput(
         edited_text=body,
         gated_segments=evidence.draft.segments if evidence.draft else [],
         founder_materials=evidence.founder_materials,
         idempotency_key=input.idempotency_key,
     ))
-    limit = linked_max_chars(text, input.product_url, body, MAX_REPLY_CHARS) if linked else MAX_REPLY_CHARS
+    limit = linked_max_chars(text, linked, body, MAX_REPLY_CHARS) if linked else MAX_REPLY_CHARS
     if linked and len(body.strip()) > limit:
         results.append(SentenceGateResult(
             sentence="[edited text]",
@@ -641,13 +645,15 @@ async def claim_gate(input: ClaimGateInput) -> Union[ClaimGateResult, GateSummar
         if evidence.reply_plan is not None else []
     )
     link = False
+    # Issue #65: the related link the plan picked, else the product URL
+    url = reply_link(evidence.reply_plan, input.product_url)
     if draft.segments:
         result = await _claim_gate(ClaimGateInput(
             segments=draft.segments,
             founder_materials=evidence.founder_materials,
             idempotency_key=input.idempotency_key,
         ))
-        if input.product_url and result.passed and not plan_rows:
+        if url and result.passed and not plan_rows:
             link = (
                 (evidence.reply_plan is not None and evidence.reply_plan.mention_product is True)
                 or any(seg.kind == "claim" for seg in result.segments)
@@ -669,7 +675,7 @@ async def claim_gate(input: ClaimGateInput) -> Union[ClaimGateResult, GateSummar
             draft.text = result.draft_text
         if link:
             # Issue #41: code, never the model, adds the link
-            draft.text = append_product_link(draft.text, input.product_url)
+            draft.text = append_product_link(draft.text, url)
         draft.segments = result.segments
         rows = plan_rows + [[sentence, reason] for sentence, reason in result.failed_sentences]
     else:

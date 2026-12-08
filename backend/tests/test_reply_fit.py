@@ -434,7 +434,7 @@ class CountingFakeAgent(FakeReplyAgent):
         ]
         return evidence
 
-    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False):
+    async def plan(self, post, evidence, idempotency_key, feedback=None, written=False, related_links=None):
         self.plan_calls += 1
         return await super().plan(post, evidence, idempotency_key, feedback, written)
 
