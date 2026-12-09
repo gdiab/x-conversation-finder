@@ -4,8 +4,8 @@
   <product>."), the written drafter writes the product sentence in one
   founder shape, "In <product>, which we build, <feature>.".
 - The product sentence's topic is the picked related link's note, and the
-  note is never a source of facts or wording; an exact copy of it in the
-  reply is taken out by code.
+  note is never a source of facts or wording; a model draft that copies it
+  fails its check and is drafted again.
 - The first sentence adds a point instead of a verdict on the post.
 - A passing draft gets the link only when a product-claim sentence names the
   product or uses "we": a claim the checker found in a sentence that does
@@ -17,22 +17,16 @@ a temporary database. Synthetic data only.
 """
 
 import dataclasses
-import json
-from types import SimpleNamespace
 
 import pytest
 from temporalio.testing import WorkflowEnvironment
 
 from backend.adapters.fake_claim_checker import FakeClaimChecker
 from backend.adapters.plain_claim_checker import build_check_prompt
-from backend.adapters.plain_reply_agent import (
-    PlainReplyAgent,
-    build_written_draft_prompt,
-    founder_voice_rule,
-    says_who_builds,
-    without_link_note,
-)
+from backend.adapters.plain_reply_agent import build_written_draft_prompt, founder_voice_rule
 from backend.gate.brief import split_brief
+from backend.gate.product_link import PRODUCT_LINK_CHARS
+from backend.gate.written_check import COPIED_NOTE_FAILURE, names_product, prepare_check, says_who_builds
 from backend.models import ReplyPlan
 from backend.models.related_link import RelatedLink
 from backend.models.written import BriefSentence, ClaimCheckRequest
@@ -75,12 +69,14 @@ def _sentences(*texts):
 
 
 def test_a_we_sentence_that_names_the_product_says_who_builds_it():
-    assert says_who_builds("We build Acme Relay.", ["Relay"])
-    assert says_who_builds("we maintain relay together.", ["Relay"])
+    assert says_who_builds("We build Acme Relay.", "Relay")
+    assert says_who_builds("we maintain relay together.", "Acme", ["Relay"])
     # "our" alone, or "we" without the product, says nothing about who builds it
-    assert not says_who_builds("Our dashboard shows delivery latency per endpoint.", ["Relay"])
-    assert not says_who_builds("We like webhooks.", ["Relay"])
-    assert not says_who_builds("Relay delivers webhooks.", ["Relay"])
+    assert not says_who_builds("Our dashboard shows delivery latency per endpoint.", "Relay")
+    assert not says_who_builds("We like webhooks.", "Relay")
+    assert not says_who_builds("Relay delivers webhooks.", "Relay")
+    # The triggers' own whole-word name matching: "Replaying" is not "Relay"
+    assert not says_who_builds("We are replaying deliveries.", "Relay")
 
 
 def test_the_founder_shape_is_offered_only_with_a_brief_sentence_saying_who_builds_it(sample_post):
@@ -92,6 +88,7 @@ def test_the_founder_shape_is_offered_only_with_a_brief_sentence_saying_who_buil
     assert "which we build" not in build_written_draft_prompt(_request(sample_post, brief=RELAY_BRIEF))
     # An alias counts as the product's name
     assert founder_voice_rule("Acme Relay", _sentences("We build Relay."), ["Relay"])
+    assert founder_voice_rule("Relay", _sentences("We are replaying deliveries.")) == ""
 
 
 def test_the_drafter_gets_the_founder_shape_only_when_the_plan_mentions_the_product(sample_post):
@@ -115,42 +112,41 @@ def test_the_notes_topic_is_part_of_the_product_rule_and_never_a_source(sample_p
     assert NOTE not in build_written_draft_prompt(_request(sample_post, plan=no_mention))
 
 
-@pytest.mark.parametrize("text, expected", [
-    (f"Retries hide misses. In Relay, which we build, a delivery is retried. {NOTE}.",
-     "Retries hide misses. In Relay, which we build, a delivery is retried."),
-    (f"Retries hide misses.\n{NOTE.upper()}", "Retries hide misses."),
-    ("Retries hide misses.\nIn Relay, which we build, a delivery is retried.",
-     "Retries hide misses.\nIn Relay, which we build, a delivery is retried."),
-    ("", ""),
+def _check(text, **kw):
+    return prepare_check(text, split_brief(WE_BRIEF), RELAY_NAME, RELAY_ALIASES, [], True, **kw)
+
+
+@pytest.mark.parametrize("text", [
+    f"Retries hide misses. {NOTE}.",
+    f"Retries hide misses.\n{NOTE.upper()}",
+    f"Retries hide misses. {NOTE}, and more.",
 ])
-def test_a_copy_of_the_note_is_taken_out_and_line_breaks_stay(text, expected):
-    assert without_link_note(text, NOTE) == expected
+def test_a_draft_that_copies_the_note_fails_its_check(text):
+    assert ["[reply]", COPIED_NOTE_FAILURE] in _check(text, link_note=NOTE).structural_failures
 
 
-def test_without_a_note_the_text_is_unchanged():
-    assert without_link_note("Retries  hide misses.", "") == "Retries  hide misses."
+def test_a_draft_without_the_note_or_without_a_note_passes_that_rule():
+    assert ["[reply]", COPIED_NOTE_FAILURE] not in _check("Retries hide misses.", link_note=NOTE).structural_failures
+    assert ["[reply]", COPIED_NOTE_FAILURE] not in _check(f"Retries hide misses. {NOTE}.").structural_failures
 
 
 @pytest.mark.asyncio
-async def test_the_drafter_takes_a_copied_note_out_of_its_reply(sample_post):
-    reply = f"Retries hide misses. Relay can retry a failed delivery up to five times. {NOTE}"
-    completions = SimpleNamespace(calls=[])
-
-    async def create(**kwargs):
-        completions.calls.append(kwargs)
-        return SimpleNamespace(
-            choices=[SimpleNamespace(
-                message=SimpleNamespace(content=json.dumps({"reply": reply, "support": []})),
-                finish_reason="stop",
-            )],
-            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
-        )
-
-    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    agent = PlainReplyAgent(openai_client=client, require_budget_meter=False)
-    request = _request(sample_post, plan=dataclasses.replace(PLAN, related_link=LINK))
-    evidence = await agent.draft_written(request, "key")
-    assert evidence.draft.text == "Retries hide misses. Relay can retry a failed delivery up to five times."
+async def test_a_draft_that_copied_the_note_is_drafted_again(make_review_input):
+    first = f"{FEATURE} {NOTE}."
+    agent = WritingAgent(
+        texts=[first, f"{FEATURE} {QUESTION}"],
+        plans=[dataclasses.replace(mention_plan(True), related_link=LINK)],
+    )
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with _worker(env, agent=agent, checker=BriefReadingChecker()):
+            handle = await _start(
+                env, make_review_input, "67_copied_note", product_url=URL,
+                product_brief=f"{PROBLEM}\n\n{FEATURE}", related_links=[LINK],
+            )
+            card = await wait_for_card_ready(handle)
+            assert agent.previous_texts[1] == first
+            assert COPIED_NOTE_FAILURE in agent.prompts[1]
+            assert card["evidence"]["draft"]["text"] == f"{FEATURE} {QUESTION} {LINK.url}"
 
 
 # ---------- the first sentence ----------
@@ -203,6 +199,17 @@ async def test_only_a_claim_that_names_the_product_gets_the_link(make_review_inp
             assert draft["claim_gate"]["passed"]
             assert any(c["kind"] == "claim" for c in draft["sentence_checks"])
             assert draft["text"] == (f"{text} {URL}" if linked else text)
+
+
+def test_the_link_budget_follows_the_same_rule_as_the_append():
+    # A number alone is a trigger, but it does not name the product: 280
+    text = "Two retries hide misses for a day. " + "x" * (270 - 35)
+    prepared = _check(text, product_link_chars=PRODUCT_LINK_CHARS)
+    assert not names_product(prepared.triggers)
+    assert not any("characters" in reason for _, reason in prepared.structural_failures)
+    named = _check("Relay retries hide misses. " + "x" * (265 - 27), product_link_chars=PRODUCT_LINK_CHARS)
+    assert names_product(named.triggers)
+    assert any("at most 256 characters" in reason for _, reason in named.structural_failures)
 
 
 # ---------- the checker's citation format ----------

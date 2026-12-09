@@ -30,7 +30,7 @@ from backend.planning import MAX_REASON_CHARS
 from backend.ports import ReplyAgentPort
 from backend.ports.reply_agent import WrittenDraftRequest
 from backend.gate.brief import render_brief_sentence
-from backend.gate.written_check import MAX_CHARS, MAX_SENTENCES
+from backend.gate.written_check import MAX_CHARS, MAX_SENTENCES, says_who_builds
 from backend.gate.product_link import X_LINK_CHARS
 from backend.models.written import DRAFT_MODE_WRITTEN, BriefSentence, DrafterHint, WrittenDraftInfo
 from backend.activities.claim_gate_activity import (
@@ -439,31 +439,9 @@ def related_link_note(about: str, name: str) -> str:
         f"\n  of the product sentence: find the brief sentences that state what {name} does on it, and"
         "\n  write the product sentence from them. Use another brief sentence only if none states it."
         "\n  The reader clicks through to the post for the rest. The note is not a brief sentence:"
-        "\n  never take a fact or wording from it, and do not copy it or any link into the reply."
+        "\n  never take a fact or wording from it, and do not copy it or any link into the reply:"
+        "\n  code checks for a copy of it, and the reply fails."
     )
-
-
-def without_link_note(text: str, about: str) -> str:
-    """Issue #67: the drafter sometimes copies the picked link's note into
-    the reply, as if it were the link. Code takes an exact copy out (any
-    case, with its full stop); it only removes text the prompt supplied, and
-    line breaks stay, as parse_written_draft keeps them."""
-    note = about.strip().rstrip(".")
-    if not note or not text:
-        return text
-    stripped = re.sub(re.escape(note) + r"\.?", "", text, flags=re.IGNORECASE)
-    lines = (" ".join(line.split()) for line in stripped.splitlines())
-    return "\n".join(line for line in lines if line)
-
-
-WE = re.compile(r"\bwe\b", re.IGNORECASE)
-
-
-def says_who_builds(sentence: str, names: Sequence[str]) -> bool:
-    """A brief sentence with "we" that names the product ("We build
-    <product>."): the support a founder-voice product sentence cites."""
-    folded = sentence.casefold()
-    return bool(WE.search(sentence)) and any(n.strip() and n.strip().casefold() in folded for n in names)
 
 
 def founder_voice_rule(
@@ -479,7 +457,7 @@ def founder_voice_rule(
     that the people do what the brief says the product does; the rule keeps
     the product as the subject. The feature keeps its brief wording, whole:
     the same checker rejected a shortened brief sentence it accepted whole."""
-    if not any(says_who_builds(sentence.text, [name, *aliases]) for sentence in brief_sentences):
+    if not any(says_who_builds(sentence.text, name, aliases) for sentence in brief_sentences):
         return ""
     return (
         f"\n- Write the product sentence as the founder: \"In {name}, which we build, <feature>.\", with"
@@ -1038,8 +1016,6 @@ Max {max_chars} chars total after text insertion.{link_note}"""
         self._raise_if_truncated("draft", response)
 
         text, hints = parse_written_draft(response.choices[0].message.content)
-        picked = request.plan.related_link
-        text = without_link_note(text, picked.about if picked else "")
 
         evidence = request.evidence
         steers = evidence.draft.steers_applied if evidence.draft else []

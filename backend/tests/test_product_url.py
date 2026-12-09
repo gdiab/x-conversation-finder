@@ -2,8 +2,9 @@
 
 The Start Watch form's "Product URL" is stored on the watch and passed to its
 Reviews. After a draft passes its check, code appends " <url>"; the model is
-never asked to write it. Only drafts that name the product get it (the plan
-says to mention the product, or a sentence is checked as a product claim).
+never asked to write it. Only drafts that name the product get it (since
+issue #67: a sentence names the product or uses "we"/"our"; see
+gate.written_check.names_product).
 The check runs on the sentences without the URL, which get 280 - 24 = 256
 characters with it. A founder edit keeps the link unless the founder deletes
 it, and the check of the edit ignores a trailing product URL without
@@ -175,9 +176,10 @@ def test_a_text_that_does_not_name_the_product_keeps_280_characters():
     assert not prepared.structural_failures
 
 
-def test_a_claim_only_the_checker_found_gets_the_link_budget_too():
+def test_a_claim_only_the_checker_found_gets_no_link_budget():
     """No trigger fired, but the checker reads a sentence as a supported
-    product claim: the link follows, so 256 applies after the verdicts."""
+    product claim. Issue #67: the sentence does not name the product, so no
+    link follows (names_product) and X's 280 applies."""
     first = "The retry layer handles failed deliveries for you."
     second = "a" * (260 - len(first) - 1)
     text = f"{first} {second}"
@@ -188,10 +190,8 @@ def test_a_claim_only_the_checker_found_gets_the_link_budget_too():
         ClaimVerdict(index=2, about_product=False),
     ]
     result = judge(prepared, verdicts)
-    assert not result.passed
-    assert any("at most 256 characters" in reason for _, reason in result.failures)
-    # The same text without the link budget passes
-    assert judge(_prepared(text), verdicts).passed
+    assert result.passed
+    assert [c.kind for c in result.sentences] == ["claim", "non_claim"]
 
 
 # ---------- written drafts (the live app's DRAFT_MODE) ----------
