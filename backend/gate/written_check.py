@@ -83,6 +83,9 @@ TRIGGER_NUMBER = "number"
 TRIGGER_COMPARISON = "comparison"
 TRIGGER_FEATURE_TERM = "feature_term"
 
+COPIED_NOTE_FAILURE = (
+    "The reply copies the note on the related link; code adds the link after the reply, so leave the note out"
+)
 NO_MENTION_PLAN_FAILURE = "the reply plan says not to mention the product, but the draft has a product claim"
 MENTION_PLAN_FAILURE = "the reply plan says to mention the product, but the draft has no product claim"
 
@@ -95,6 +98,28 @@ TRIGGER_LABELS = {
 }
 
 FIRST_PERSON_PLURAL = frozenset({"we", "our", "ours", "us", "ourselves"})
+
+# Issue #67: the triggers that show the reader whose product a sentence is
+# about. A sentence with one is always checked as a product claim, so code
+# knows before the checker call whether a passing text gets the product link.
+NAMING_TRIGGERS = frozenset({TRIGGER_PRODUCT_NAME, TRIGGER_FIRST_PERSON_PLURAL})
+
+
+def names_product(triggers: Sequence[Sequence[TriggerHit]]) -> bool:
+    """Whether a text names the product or speaks as its makers ("we",
+    "our"): the one rule for whether it gets the product link, used for its
+    length budget and for the append (issues #41, #67). A claim only the
+    checker found (a brief sentence about the problem, which never names the
+    product) gets no link: a bare link after it reads as spam."""
+    return any(hit.trigger in NAMING_TRIGGERS for hits in triggers for hit in hits)
+
+
+def says_who_builds(sentence: str, product_name: str, product_aliases: Optional[Sequence[str]] = None) -> bool:
+    """A brief sentence that names the product and speaks as its makers
+    ("We build <product>."), read with the triggers' own name matching
+    (issue #67)."""
+    found = {hit.trigger for hit in find_triggers(sentence, product_name, product_aliases)}
+    return NAMING_TRIGGERS <= found
 
 # Number words; any digit counts too. The list is closed and read broadly,
 # because the amendment says "any number": cardinals, ordinals, fractions and
@@ -355,10 +380,6 @@ class PreparedCheck:
     structural_failures: List[List[str]] = field(default_factory=list)
     # The reply plan's product decision, where code alone can see it is broken
     plan_failures: List[str] = field(default_factory=list)
-    # issue #41: the length limit, and the characters the product link takes
-    # when the text names the product (it is appended after the check)
-    max_chars: int = MAX_CHARS
-    product_link_chars: int = 0
 
     @property
     def needs_checker(self) -> bool:
@@ -457,6 +478,7 @@ def prepare_check(
     mention_product: Optional[bool] = None,
     max_chars: int = MAX_CHARS,
     product_link_chars: int = 0,
+    link_note: str = "",
 ) -> PreparedCheck:
     """Split the text, run the triggers and apply everything code can decide alone.
 
@@ -467,9 +489,12 @@ def prepare_check(
     that ends with the product link, which is checked without it), and
     `product_link_chars` what the product link takes if the text names the
     product: a model draft that passes with a product claim gets the link
-    appended, so its sentences must leave room for it. Code knows here that
-    the text names the product when the plan says to mention it or a trigger
-    fired; judge() applies the same limit once the checker found a claim.
+    appended, so its sentences must leave room for it. Whether it names the
+    product is `names_product`, known here from the triggers (issue #67).
+
+    Issue #67: `link_note` is the founder's note on the related link a model
+    draft will end with. Code adds the link; a draft that copies the note
+    fails, so the drafter writes it again (a founder edit passes none).
     """
     name, aliases = clean_names(product_name, product_aliases)
     terms = clean_feature_terms(feature_terms)
@@ -483,10 +508,12 @@ def prepare_check(
             ["[reply]", f"The reply must have at most {MAX_SENTENCES} sentences (got {len(sentences)})"]
         )
     triggered = [i for i, hits in enumerate(triggers) if hits]
-    names_product = mention_product is True or bool(triggered)
-    length_failure = _length_failure(text, max_chars, product_link_chars if names_product else 0)
+    length_failure = _length_failure(text, max_chars, product_link_chars if names_product(triggers) else 0)
     if length_failure:
         failures.append(["[reply]", length_failure])
+    note = _fold(link_note.strip().rstrip("."))
+    if note and note in _fold(text):
+        failures.append(["[reply]", COPIED_NOTE_FAILURE])
     if len(triggered) > MAX_PRODUCT_CLAIMS:
         failures.append([
             "[reply]",
@@ -541,8 +568,6 @@ def prepare_check(
         feature_terms=terms,
         structural_failures=failures,
         plan_failures=plan_failures,
-        max_chars=max_chars,
-        product_link_chars=product_link_chars,
     )
 
 
@@ -763,13 +788,6 @@ def judge(
             claim.reason = f"{claim.reason} {too_many}".strip() if not claim.passed else too_many
             claim.passed = False
     failures += [[c.sentence, c.reason] for c in checks if not c.passed]
-    if claims and prepared.product_link_chars:
-        # issue #41: the checker found a product claim code did not trigger
-        # on, so the product link will follow; prepare_check left the room
-        # for it unchecked. (A text already too long has its failure.)
-        length_failure = _length_failure(prepared.text, prepared.max_chars, prepared.product_link_chars)
-        if length_failure and not any(f[1] == length_failure for f in failures):
-            failures.append(["[reply]", length_failure])
     plan_failures = plan_product_failures(checks, mention_product)
     passed = not failures and not plan_failures
     if passed:

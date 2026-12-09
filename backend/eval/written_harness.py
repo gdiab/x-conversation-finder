@@ -41,7 +41,9 @@ from temporalio.converter import value_to_type
 
 from backend.budget import prompt_token_bound
 from backend.gate.brief import split_brief
-from backend.gate.product_link import PRODUCT_LINK_CHARS, reply_link, strip_link, watch_links, writer_max_chars
+from backend.gate.product_link import (
+    draft_link, reply_link, strip_link, watch_links, writer_max_chars,
+)
 from backend.gate.written_check import (
     MAX_CHARS,
     MAX_PRODUCT_CLAIMS,
@@ -484,9 +486,12 @@ async def check_text(
     mention_product: Optional[bool],
     checker: ClaimCheckerPort,
     key: str,
+    plan: Optional[ReplyPlan] = None,
 ) -> WrittenCheckResult:
     """The check_written_draft activity's steps, without its activity context
-    (the removal lookups: cards with removed text are never loaded here)."""
+    (the removal lookups: cards with removed text are never loaded here).
+    The link's budget and note come from `draft_link`, as in the activity."""
+    link = draft_link(plan, settings.product_url)
     prepared = prepare_check(
         text,
         split_brief(settings.product_brief),
@@ -494,7 +499,8 @@ async def check_text(
         settings.product_aliases,
         settings.key_features,
         mention_product,
-        product_link_chars=PRODUCT_LINK_CHARS if settings.product_url else 0,
+        product_link_chars=link.chars,
+        link_note=link.note,
     )
     if not prepared.needs_checker:
         return judge(prepared, None, mention_product)
@@ -636,6 +642,7 @@ async def run_written_path(
             checks[text] = await check_text(
                 text, settings, plan.mention_product, checker,
                 f"harness:{review.workflow_id}:{sample}:check:{attempt}",
+                plan,
             )
         result = checks[text]
         record_written_check(evidence.draft, result)

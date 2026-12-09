@@ -17,14 +17,14 @@ from backend.activities.store_activities import card_post_text_removed, post_rem
 from backend.budget import meter_inference
 from backend.gate.brief import split_brief
 from backend.gate.product_link import (
-    PRODUCT_LINK_CHARS,
+    DraftLink,
     append_product_link,
+    draft_link,
     linked_max_chars,
-    reply_link,
     strip_link,
     watch_links,
 )
-from backend.gate.written_check import MAX_CHARS, judge, prepare_check
+from backend.gate.written_check import MAX_CHARS, judge, names_product, prepare_check
 from backend import review_docs
 from backend.gate.failures import PLAN_FAILURE_MARKER, DraftFailures
 from backend.models import ClaimGateResult, Evidence, RelatedLink
@@ -104,15 +104,6 @@ class CheckWrittenDraftInput:
     related_links: Optional[List[RelatedLink]] = None
 
 
-def names_product(result: WrittenCheckResult, mention_product: Optional[bool]) -> bool:
-    """Whether a passing written draft gets the product link (issue #41):
-    the plan says to mention the product, or a sentence was checked as a
-    product claim (and, the draft having passed, supported)."""
-    return result.passed and (
-        mention_product is True or any(s.kind == "claim" for s in result.sentences)
-    )
-
-
 class WrittenCheckActivities:
     """Written-draft check with an injected claim checker."""
 
@@ -147,10 +138,15 @@ class WrittenCheckActivities:
         return await self._check(input.text, input)
 
     async def _check(
-        self, text: str, input: CheckWrittenDraftInput, max_chars: int = MAX_CHARS, product_link_chars: int = 0
+        self,
+        text: str,
+        input: CheckWrittenDraftInput,
+        max_chars: int = MAX_CHARS,
+        product_link_chars: int = 0,
+        link_note: str = "",
     ) -> WrittenCheckResult:
-        """The check itself; `max_chars` and `product_link_chars` are the
-        length rule (issue #41, see prepare_check)."""
+        """The check itself; `max_chars`, `product_link_chars` and
+        `link_note` are the link rules (issues #41, #67, see prepare_check)."""
         activity.logger.info(
             f"Checking written text: {len(text)} chars (key: {input.idempotency_key})"
         )
@@ -177,6 +173,7 @@ class WrittenCheckActivities:
             input.mention_product,
             max_chars=max_chars,
             product_link_chars=product_link_chars,
+            link_note=link_note,
         )
         if not prepared.needs_checker:
             result = judge(prepared, None, input.mention_product)
@@ -204,14 +201,15 @@ class WrittenCheckActivities:
         history (issue #23); see CheckWrittenDraftInput."""
         workflow_id = activity.info().workflow_id
         what = "not checking"
-        link = None
+        link = DraftLink(url=None)
         if input.source_is_founder_text:
             text = review_docs.load_doc(workflow_id, input.post_id, input.source_slot, str, what)
         else:
             evidence = review_docs.load_doc(workflow_id, input.post_id, input.source_slot, Evidence, what)
             text = evidence.draft.text if evidence.draft else ""
-            # Issue #65: the related link the plan picked, else the product URL
-            link = reply_link(evidence.reply_plan, input.product_url)
+            # Issues #65, #67: the related link the plan picked (else the
+            # product URL), its budget, and its note the draft must not copy
+            link = draft_link(evidence.reply_plan, input.product_url)
         # Issue #41: the sentences are checked without a trailing product
         # link. A founder's text keeps its link and is checked under the
         # budget X leaves after it; its result is kept by the whole text, as
@@ -225,12 +223,12 @@ class WrittenCheckActivities:
             link_chars = 0
             digest = review_docs.text_digest(text)
         else:
-            max_chars, link_chars = MAX_CHARS, (PRODUCT_LINK_CHARS if link else 0)
+            max_chars, link_chars = MAX_CHARS, link.chars
             digest = review_docs.text_digest(body)
         cache = review_docs.check_slot(input.kind, digest)
         result = review_docs.find_doc(workflow_id, input.post_id, cache, WrittenCheckResult)
         if result is None:
-            checked = await self._check(body, input, max_chars, link_chars)
+            checked = await self._check(body, input, max_chars, link_chars, link.note)
             # The first finished check of a text stands (another update may
             # have checked the same text meanwhile)
             result = review_docs.save_doc(workflow_id, input.post_id, cache, checked, first_wins=True)
@@ -240,11 +238,11 @@ class WrittenCheckActivities:
             target = review_docs.load_doc(workflow_id, input.post_id, input.record_slot, Evidence, what)
             if target.draft is not None:
                 record_written_check(target.draft, result)
-                if link:
+                if link.url:
                     # Issue #41: code, never the model, adds the link
                     target.draft.text = (
-                        append_product_link(body, link)
-                        if names_product(result, input.mention_product) else body
+                        append_product_link(body, link.url)
+                        if result.passed and names_product([s.triggers for s in result.sentences]) else body
                     )
                 draft_digest = review_docs.text_digest(target.draft.text)
                 review_docs.save_doc(workflow_id, input.post_id, input.record_slot, target)

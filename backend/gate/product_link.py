@@ -25,6 +25,7 @@ Everything here is pure and runs inside activities or the API, never in
 workflow code.
 """
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
@@ -116,6 +117,28 @@ def reply_link(plan: Optional["ReplyPlan"], product_url: Optional[str]) -> Optio
     if plan is not None and plan.related_link is not None:
         return plan.related_link.url
     return product_url
+
+
+@dataclass(frozen=True)
+class DraftLink:
+    """The link a model draft that names the product ends with, as its
+    written check needs it (issues #41, #65, #67): the URL (None for a watch
+    without links), the characters it takes, and the founder's note on a
+    picked related link ("" otherwise), which the draft must not copy."""
+
+    url: Optional[str]
+    note: str = ""
+
+    @property
+    def chars(self) -> int:
+        return PRODUCT_LINK_CHARS if self.url else 0
+
+
+def draft_link(plan: Optional["ReplyPlan"], product_url: Optional[str]) -> DraftLink:
+    """The one place the check_written_draft activity and the redraft harness
+    get a model draft's link from, so their checks cannot drift."""
+    picked = plan.related_link if plan is not None else None
+    return DraftLink(url=reply_link(plan, product_url), note=picked.about if picked is not None else "")
 
 
 def append_product_link(body: str, url: str) -> str:
