@@ -380,10 +380,6 @@ class PreparedCheck:
     structural_failures: List[List[str]] = field(default_factory=list)
     # The reply plan's product decision, where code alone can see it is broken
     plan_failures: List[str] = field(default_factory=list)
-    # issue #41: the length limit, and the characters the product link takes
-    # when the text names the product (it is appended after the check)
-    max_chars: int = MAX_CHARS
-    product_link_chars: int = 0
 
     @property
     def needs_checker(self) -> bool:
@@ -572,8 +568,6 @@ def prepare_check(
         feature_terms=terms,
         structural_failures=failures,
         plan_failures=plan_failures,
-        max_chars=max_chars,
-        product_link_chars=product_link_chars,
     )
 
 

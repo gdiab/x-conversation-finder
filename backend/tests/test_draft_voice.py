@@ -33,7 +33,7 @@ from backend.models.written import BriefSentence, ClaimCheckRequest
 from backend.ports.reply_agent import WrittenDraftRequest
 from backend.tests.test_product_url import URL, _start, mention_plan
 from backend.tests.test_written_drafter import _evidence
-from backend.tests.test_written_workflow import WritingAgent, _worker
+from backend.tests.test_written_workflow import PRODUCT, WritingAgent, _worker
 from backend.tests.review_waits import wait_for_card_ready
 from backend.tests.written_helpers import RELAY_ALIASES, RELAY_BRIEF, RELAY_NAME
 
@@ -199,6 +199,27 @@ async def test_only_a_claim_that_names_the_product_gets_the_link(make_review_inp
             assert draft["claim_gate"]["passed"]
             assert any(c["kind"] == "claim" for c in draft["sentence_checks"])
             assert draft["text"] == (f"{text} {URL}" if linked else text)
+
+
+@pytest.mark.asyncio
+async def test_the_harness_fails_a_copied_note_as_the_live_check_does(sample_post):
+    from backend.eval.written_harness import StoredReview, WatchSettings, run_written_path
+    from backend.models import Evidence
+
+    copied = f"{FEATURE} {NOTE}."
+    agent = WritingAgent(texts=[copied, f"{FEATURE} {QUESTION}"])
+    review = StoredReview(
+        workflow_id="review:test:1001", topic="reliability", post=sample_post,
+        evidence=Evidence(post_id="1001", matched_topic="reliability", why_it_fits="It asks.",
+                          confidence_score=0.9, confidence_inputs={}, founder_materials=[]),
+    )
+    settings = WatchSettings(
+        product_brief=f"{PROBLEM}\n\n{FEATURE}", product_name=PRODUCT, product_url=URL, related_links=[LINK],
+    )
+    plan = dataclasses.replace(mention_plan(True), related_link=LINK)
+    attempts = await run_written_path(review, settings, plan, agent, BriefReadingChecker(), max_attempts=2)
+    assert [a.passed for a in attempts] == [False, True]
+    assert attempts[0].reasoning.endswith(f": {COPIED_NOTE_FAILURE}")
 
 
 def test_the_link_budget_follows_the_same_rule_as_the_append():

@@ -118,6 +118,14 @@ def reply_link(plan: Optional["ReplyPlan"], product_url: Optional[str]) -> Optio
     return product_url
 
 
+def reply_link_note(plan: Optional["ReplyPlan"]) -> str:
+    """The founder's note on the related link the reply plan picked, or "":
+    a model draft must not copy it (issue #67; prepare_check's link_note)."""
+    if plan is not None and plan.related_link is not None:
+        return plan.related_link.about
+    return ""
+
+
 def append_product_link(body: str, url: str) -> str:
     """The draft as it is posted: the checked sentences, one space, the URL.
 

@@ -21,6 +21,7 @@ from backend.gate.product_link import (
     append_product_link,
     linked_max_chars,
     reply_link,
+    reply_link_note,
     strip_link,
     watch_links,
 )
@@ -210,8 +211,7 @@ class WrittenCheckActivities:
             # Issue #65: the related link the plan picked, else the product URL
             link = reply_link(evidence.reply_plan, input.product_url)
             # Issue #67: a draft must not copy the picked link's note
-            picked = evidence.reply_plan.related_link if evidence.reply_plan else None
-            note = picked.about if picked else ""
+            note = reply_link_note(evidence.reply_plan)
         # Issue #41: the sentences are checked without a trailing product
         # link. A founder's text keeps its link and is checked under the
         # budget X leaves after it; its result is kept by the whole text, as
