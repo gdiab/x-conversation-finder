@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Related links (issue #65)**: a watch can list up to 8 related links, each with a one-line note. The reply plan picks the one that fits a post, and a draft that names the product ends with it instead of the Product URL (Start Watch form, API, `xcf --related-link`, MCP `related_links`).
 
+### Changed
+- **Founder voice in drafts (issue #67)**: with a brief sentence such as "We build <product>.", the product sentence reads "In <product>, which we build, <feature>.", on the topic of the picked related link; the first sentence adds a point instead of judging the post; a draft gets its link only when a product-claim sentence names the product or uses "we".
+
 ## [0.1.0] - 2026-12-05
 
 First single-user, headless + UI release of `x-conversation-finder`.

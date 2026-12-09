@@ -24,7 +24,9 @@ from backend.gate.product_link import (
     strip_link,
     watch_links,
 )
-from backend.gate.written_check import MAX_CHARS, judge, prepare_check
+from backend.gate.written_check import (
+    MAX_CHARS, TRIGGER_FIRST_PERSON_PLURAL, TRIGGER_PRODUCT_NAME, judge, prepare_check,
+)
 from backend import review_docs
 from backend.gate.failures import PLAN_FAILURE_MARKER, DraftFailures
 from backend.models import ClaimGateResult, Evidence, RelatedLink
@@ -104,12 +106,24 @@ class CheckWrittenDraftInput:
     related_links: Optional[List[RelatedLink]] = None
 
 
-def names_product(result: WrittenCheckResult, mention_product: Optional[bool]) -> bool:
-    """Whether a passing written draft gets the product link (issue #41):
-    the plan says to mention the product, or a sentence was checked as a
-    product claim (and, the draft having passed, supported)."""
-    return result.passed and (
-        mention_product is True or any(s.kind == "claim" for s in result.sentences)
+# The triggers that show the reader whose product a sentence is about
+NAMING_TRIGGERS = frozenset({TRIGGER_PRODUCT_NAME, TRIGGER_FIRST_PERSON_PLURAL})
+
+
+def names_product(result: WrittenCheckResult) -> bool:
+    """Whether a passing written draft gets the product link (issue #41): a
+    sentence checked as a product claim (and, the draft having passed,
+    supported) names the product or speaks as its makers ("we", "our").
+
+    Issue #67: before, the plan saying to mention the product, or any claim
+    sentence, was enough. A live draft passed with one brief sentence about
+    the problem ("Running several coding agents usually turns the human into
+    the agents' standup meeting."), which the checker counted as a claim but
+    which never names the product, and got the link: a bare link after a
+    generic sentence reads as spam."""
+    return result.passed and any(
+        s.kind == "claim" and any(hit.trigger in NAMING_TRIGGERS for hit in s.triggers)
+        for s in result.sentences
     )
 
 
@@ -244,7 +258,7 @@ class WrittenCheckActivities:
                     # Issue #41: code, never the model, adds the link
                     target.draft.text = (
                         append_product_link(body, link)
-                        if names_product(result, input.mention_product) else body
+                        if names_product(result) else body
                     )
                 draft_digest = review_docs.text_digest(target.draft.text)
                 review_docs.save_doc(workflow_id, input.post_id, input.record_slot, target)

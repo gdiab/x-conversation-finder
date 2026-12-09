@@ -7,7 +7,7 @@ This is the baseline for ADR-0006 evaluation.
 
 import json
 import re
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 from openai import AsyncOpenAI
 from backend.adapters.metered_completion import metered_json_completion, raise_if_truncated
@@ -32,7 +32,7 @@ from backend.ports.reply_agent import WrittenDraftRequest
 from backend.gate.brief import render_brief_sentence
 from backend.gate.written_check import MAX_CHARS, MAX_SENTENCES
 from backend.gate.product_link import X_LINK_CHARS
-from backend.models.written import DRAFT_MODE_WRITTEN, DrafterHint, WrittenDraftInfo
+from backend.models.written import DRAFT_MODE_WRITTEN, BriefSentence, DrafterHint, WrittenDraftInfo
 from backend.activities.claim_gate_activity import (
     split_into_sentences,
     claim_selectability_error,
@@ -427,12 +427,67 @@ def product_link_note(max_chars: int) -> str:
 def related_link_note(about: str, name: str) -> str:
     """Issue #65: the reply ends with the related link the plan picked; the
     drafter is told what it covers, so the product sentence leads into it.
-    What the sentence says still comes only from the brief."""
+    What the sentence says still comes only from the brief.
+
+    Issue #67: in the first live drafts the product sentence ignored the
+    note and stated a stock brief fact, so the rule now sits with the product
+    rule and says to pick the brief sentences by the note."""
     if not about:
         return ""
     return (
-        f"\n  The link is the founder's related post, about: \"{about}\". Write the sentence about {name}"
-        "\n  on what that post covers, with the brief sentences that say it, so the reply leads into the link."
+        f"\n- The reply ends with a link to the founder's post about: \"{about}\". That is the topic"
+        f"\n  of the product sentence: find the brief sentences that state what {name} does on it, and"
+        "\n  write the product sentence from them. Use another brief sentence only if none states it."
+        "\n  The reader clicks through to the post for the rest. The note is not a brief sentence:"
+        "\n  never take a fact or wording from it, and do not copy it or any link into the reply."
+    )
+
+
+def without_link_note(text: str, about: str) -> str:
+    """Issue #67: the drafter sometimes copies the picked link's note into
+    the reply, as if it were the link. Code takes an exact copy out (any
+    case, with its full stop); it only removes text the prompt supplied, and
+    line breaks stay, as parse_written_draft keeps them."""
+    note = about.strip().rstrip(".")
+    if not note or not text:
+        return text
+    stripped = re.sub(re.escape(note) + r"\.?", "", text, flags=re.IGNORECASE)
+    lines = (" ".join(line.split()) for line in stripped.splitlines())
+    return "\n".join(line for line in lines if line)
+
+
+WE = re.compile(r"\bwe\b", re.IGNORECASE)
+
+
+def says_who_builds(sentence: str, names: Sequence[str]) -> bool:
+    """A brief sentence with "we" that names the product ("We build
+    <product>."): the support a founder-voice product sentence cites."""
+    folded = sentence.casefold()
+    return bool(WE.search(sentence)) and any(n.strip() and n.strip().casefold() in folded for n in names)
+
+
+def founder_voice_rule(
+    name: str, brief_sentences: Sequence[BriefSentence], aliases: Sequence[str] = (),
+) -> str:
+    """Issue #67: when the brief says who "we" are for the product ("We build
+    <product>."), the product sentence speaks as the founder.
+
+    One shape only, "In <product>, which we build, <feature>.": in the eval
+    the checker (gpt-4o-mini) accepted it 17 times in 18 for features the
+    brief states, and "We build <product>, where <feature>." 6 in 18. The
+    checker reads "we" as the product's makers, so "we keep a record" claims
+    that the people do what the brief says the product does; the rule keeps
+    the product as the subject. The feature keeps its brief wording, whole:
+    the same checker rejected a shortened brief sentence it accepted whole."""
+    if not any(says_who_builds(sentence.text, [name, *aliases]) for sentence in brief_sentences):
+        return ""
+    return (
+        f"\n- Write the product sentence as the founder: \"In {name}, which we build, <feature>.\", with"
+        f"\n  the verb the brief uses for what \"we\" do with {name}. <feature> is what {name} does, in the"
+        f"\n  words of its brief sentence, whole, without repeating \"{name}\". Cite both brief"
+        f"\n  sentences. {name} stays the one that does the feature: never write that \"we\" do what the"
+        f"\n  brief says {name} does (not \"we keep a record\", \"we enforce rules\"). A brief sentence"
+        "\n  about the founder's own use (\"I run ...\") does not go in this shape."
     )
 
 
@@ -448,8 +503,11 @@ def build_written_draft_prompt(request: WrittenDraftRequest) -> str:
         terms = "; or use any of these key features: " + ", ".join(request.feature_terms)
 
     product_rule = written_product_rule(name, request.plan.mention_product)
-    picked = request.plan.related_link
-    link_note = product_link_note(request.max_chars) + related_link_note(picked.about if picked else "", name)
+    if request.plan.mention_product:
+        picked = request.plan.related_link
+        product_rule += founder_voice_rule(name, request.brief_sentences, request.product_aliases or ())
+        product_rule += related_link_note(picked.about if picked else "", name)
+    link_note = product_link_note(request.max_chars)
 
     previous = ""
     failures = ""
@@ -482,6 +540,12 @@ Rules:
 - Respond to the plan's target point in your own words: agree or disagree with it, add an
   observation, answer it, or ask one specific question about the poster's own situation. Do
   not open with a greeting or with thanks, and do not repeat the post back.
+- The first sentence adds one specific point to the target point, such as a cause, a
+  consequence or a concrete detail of the poster's problem. It is not praise or a verdict on
+  the post or the poster: no "You're right", "Spot on", "I agree", "Absolutely", "Great point",
+  "Your ... sounds ...", "Your ... is crucial", and no sentence that only says the problem is
+  hard, common or frustrating. Read the poster's stance: when they say something works for
+  them, do not call it a struggle.
 {product_rule}
 - Every other sentence is about the post and the poster, not about {name}: what they said,
   their setup, their problem ("you", "your ..."). Name what you refer to; do not start a
@@ -974,6 +1038,8 @@ Max {max_chars} chars total after text insertion.{link_note}"""
         self._raise_if_truncated("draft", response)
 
         text, hints = parse_written_draft(response.choices[0].message.content)
+        picked = request.plan.related_link
+        text = without_link_note(text, picked.about if picked else "")
 
         evidence = request.evidence
         steers = evidence.draft.steers_applied if evidence.draft else []

@@ -104,7 +104,8 @@ the object also has:
   is unchanged. A sentence marked "must verify" that states nothing the brief states is
   "unsupported". When unsure, answer "unsupported".
 - "brief_sentence_ids": for "supported", the ids of the brief sentences that together entail
-  it (at least one). For "unsupported", an empty list.
+  it (at least one), as strings exactly as shown, for example ["b3", "b7"]. For "unsupported",
+  an empty list.
 - "reason": for "unsupported", one short line naming what the brief does not state. Otherwise
   an empty string.
 For every other sentence (not marked, and "about_product": false), give no verdict: set

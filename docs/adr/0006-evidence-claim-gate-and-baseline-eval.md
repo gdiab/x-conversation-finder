@@ -255,6 +255,22 @@ The 2026-11-21 amendment deferred two options to allow more than verbatim quotes
 
 **Existing watches.** A running watch keeps its input. To give it related links, stop it and start it again with the same settings plus the links, carrying over its `since_id` and seen post ids (as after issue #41).
 
+## Amendment 2026-12-09: Drafts that name the product speak as the founder (issue #67)
+
+**Context.** The first live drafts with related links (issue #65) ended with a fitting link, but the reply around it did not read like the founder: no draft used "we" although the brief said "We build <product>."; about a third opened with a verdict on the post ("You're right;", "I agree"); the product sentence stated a stock brief fact instead of what the linked post covers; and one draft got the link after a brief sentence about the problem that never named the product.
+
+**Decision.** George asked for drafts in the founder's voice that follow the picked link (2026-12-08); the rules below come from the eval.
+
+1. **One founder shape.** When a brief sentence has "we" and names the product (or an alias), the written drafter writes the product sentence as "In <product>, which we build, <feature>.", with the feature in its brief sentence's words, whole, citing both brief sentences. It never writes that "we" do what the brief says the product does. Without such a brief sentence, nothing changes. The shape is chosen by what the unchanged checker accepts: in a probe set it accepted this shape 17 times in 18 for features the brief states, "We build <product>, where <feature>." 6 in 18, and it rejected every one of 36 unsupported "we" sentences. A shortened brief sentence was rejected where the whole one passed.
+2. **The link's note is the topic, never a source.** The picked link's note moves into the product rule: the product sentence is written from the brief sentences on the note's topic. The note is not a brief sentence; the drafter is told never to take a fact or wording from it. Code takes an exact copy of the note out of the reply (it only removes text the prompt supplied).
+3. **The first sentence adds a point** to the target point (a cause, a consequence, a detail of the poster's problem), not a verdict on the post or the poster, and does not call something that works for the poster a struggle.
+4. **The link follows a sentence that names the product.** A passing written draft gets the link only when a sentence checked as a product claim names the product or uses "we"/"our" (its deterministic triggers). A claim the checker found in a sentence that does neither gets no link. The assembled path, whose claims are verbatim brief passages, is unchanged.
+5. **The checker's rules are unchanged.** Its prompt now shows the citation format (`["b3", "b7"]`): the model had answered with a bare number, which code reads as malformed and fails. Telling the checker how to read joined sentences was tried and dropped: it let "we keep a durable record" pass.
+
+**Eval (2026-12-09, gpt-4o-mini writer and checker, 20 recent cards of the two live watches whose stored plan mentions the product, plans fixed, 3 drafts each).** Drafts under plans that mention the product passed the check about as often as before (28 of 36, before 19 of 24). Every passing product sentence used the founder shape (before 0). With the "agents never poll" link, 17 of 20 passing product sentences stated that fact (before 0 of 13). Openers that only judge the post fell from 8 of 23 passing drafts to 1 of 35. A gpt-4.1-mini writer followed the link every time, but its pass rate moved between 13 and 26 of 36 across runs, and the budget meter prices every call at the gpt-4o-mini rate, so the writer model is not changed here.
+
+**Temporal.** Prompt text and activity code only: no workflow command is added, removed or reordered, and no input changes, so no `workflow.patched()` marker is needed.
+
 ## Amendment 2026-11-26: Brief suggestions from the product page (issue #42)
 
 **Context.** The brief is the only source of facts a draft may state about the product. A founder can leave out facts that would make good replies; a manual comparison of one product's README with its brief (2026-11-26) found several.
