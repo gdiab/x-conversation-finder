@@ -222,6 +222,31 @@ async def test_the_harness_fails_a_copied_note_as_the_live_check_does(sample_pos
     assert attempts[0].reasoning.endswith(f": {COPIED_NOTE_FAILURE}")
 
 
+def test_a_draft_link_is_the_picked_link_with_its_note_else_the_product_url():
+    from backend.gate.product_link import DraftLink, draft_link
+
+    picked = dataclasses.replace(PLAN, related_link=LINK)
+    assert draft_link(picked, URL) == DraftLink(url=LINK.url, note=NOTE)
+    assert draft_link(picked, None) == DraftLink(url=LINK.url, note=NOTE)
+    assert draft_link(PLAN, URL) == DraftLink(url=URL)
+    assert draft_link(None, URL) == DraftLink(url=URL)
+    assert draft_link(PLAN, None).chars == 0 and draft_link(None, URL).chars == PRODUCT_LINK_CHARS
+
+
+@pytest.mark.asyncio
+async def test_the_harness_reserves_the_picked_links_budget_without_a_product_url():
+    from backend.adapters.fake_claim_checker import FakeClaimChecker
+    from backend.eval.written_harness import WatchSettings, check_text
+
+    named = "Relay can retry a failed delivery up to five times. " + "x" * (265 - 52)
+    settings = WatchSettings(product_brief=WE_BRIEF, product_name=RELAY_NAME, product_aliases=RELAY_ALIASES)
+    picked = dataclasses.replace(PLAN, related_link=LINK)
+    result = await check_text(named, settings, True, FakeClaimChecker(), "k", picked)
+    assert any("at most 256 characters" in reason for _, reason in result.failures)
+    without = await check_text(named, settings, True, FakeClaimChecker(), "k", PLAN)
+    assert not any("characters" in reason for _, reason in without.failures)
+
+
 def test_the_link_budget_follows_the_same_rule_as_the_append():
     # A number alone is a trigger, but it does not name the product: 280
     text = "Two retries hide misses for a day. " + "x" * (270 - 35)
